@@ -247,8 +247,9 @@ app.post('/api/print', asyncHandler(async (req, res) => {
   // QR-gated tab: don't print — STAGE the job for binding. It reaches the print
   // queue only after the operator scans this workcell's Green + Red QR tags.
   if (loc.requireQrBinding || loc.reworkQrBinding) {
-    const b = bindingQueue.add(jtcToQueue, loc.id, sourceJtc, loc.bindingMode, loc, jobQuantity);
-    return res.json({ success: true, binding: true, bindingMode: loc.bindingMode, id: b.id, printJtc: b.paintingJtc, sourceJtc: b.sourceJtc });
+    const b = bindingQueue.add(jtcToQueue, loc.id, sourceJtc, loc.bindingMode, loc, jobQuantity, { reopenCompleted: true });
+    return res.json({ success: true, binding: true, bindingMode: loc.bindingMode, id: b.id,
+      printJtc: b.paintingJtc, sourceJtc: b.sourceJtc, alreadyQueued: b.printed });
   }
   const r = printQueue.add(jtcToQueue, loc.id, sourceJtc);
   res.json({
@@ -267,6 +268,7 @@ app.post('/api/queue/remove', (req, res) => { printQueue.remove(req.body?.id); r
 app.post('/api/queue/clear', (req, res) => { printQueue.clearFinished(req.body?.queueKey); res.json(printQueue.list()); });
 app.post('/api/queue/clear-all', (req, res) => { printQueue.clearAll(req.body?.queueKey); res.json(printQueue.list()); });
 app.post('/api/queue/resolve', (req, res) => { printQueue.resolve(req.body?.id, req.body?.decision); res.json(printQueue.list()); });
+app.post('/api/queue/reprint', (req, res) => { printQueue.reprint(req.body?.id); res.json(printQueue.list()); });
 // Operator "Clear printer spooler" — purge the stuck Windows spool job for this
 // tab's printer without opening Windows settings. Returns the result + the queue.
 app.post('/api/queue/clear-spooler', localSettingsOnly, async (req, res, next) => {

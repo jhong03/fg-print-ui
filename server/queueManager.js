@@ -5,6 +5,9 @@ const { randomUUID } = require('node:crypto');
 const { atomicWrite, fail } = require('./localStore');
 const { prependProcessCode, applyWorkOrderFields } = require('./paintingFlow');
 const pending = (j) => ['queued', 'submitting', 'printing', 'review'].includes(j.status);
+const isWorkOrder = (job) => !!job && (!!job.splitPart || job.workOrderQty != null);
+const protectedFromClear = (job) => isWorkOrder(job) && (pending(job) || job.status === 'error');
+const canReprint = (job) => job?.status === 'done' && !!job.tspl && !!job.target.resolved;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class PrintQueue {
@@ -14,6 +17,7 @@ class PrintQueue {
       pollMs, pollTimeoutMs, drainTimeoutMs, gapMs });
     this.jobs = []; this.lanes = {}; this.workers = new Set(); this.seq = 0;
     this.splitReleases = {};
+    this.archivedReprints = {};
     this.stopped = false; this.fault = null; this.settingsBusy = false;
     this.load();
   }
@@ -27,6 +31,7 @@ class PrintQueue {
     if (!saved || !Array.isArray(saved.jobs)) throw new Error('Invalid saved print queue');
     this.jobs = saved.jobs;
     this.splitReleases = saved.splitReleases || {};
+    this.archivedReprints = saved.archivedReprints || {};
     this.seq = Math.max(saved.sequence || 0, ...this.jobs.map((j) => Number(j.id) || 0));
     for (const j of this.jobs) {
       j.options ||= structuredClone(this.locations.get(j.location));
@@ -43,7 +48,10 @@ class PrintQueue {
     this.persist();
   }
   persist() {
-    try { atomicWrite(this.file, { sequence: this.seq, lanes: this.lanes, jobs: this.jobs, splitReleases: this.splitReleases }); }
+    try {
+      atomicWrite(this.file, { sequence: this.seq, lanes: this.lanes, jobs: this.jobs,
+        splitReleases: this.splitReleases, archivedReprints: this.archivedReprints });
+    }
     catch (e) { this.fault = 'Queue storage failed. Restore storage access and restart the app.'; this.stopped = true; throw e; }
   }
   assertWritable() { if (this.stopped) throw fail(this.fault || 'Print queue is shutting down', 503); }
@@ -65,6 +73,28 @@ class PrintQueue {
     this.jobs.push(job); this.persist(); this.kick();
     return { id: job.id, position: this.jobs.filter((j) => j.queueKey === job.queueKey && pending(j)).length, paused: lane.paused };
   }
+  reprint(id) {
+    this.assertWritable();
+    if (this.settingsBusy) throw fail('Printer settings are being saved. Try again shortly.', 409);
+    if (!Number.isSafeInteger(id) || id < 1) throw fail('Choose a valid print queue item.');
+    const original = this.jobs.find((job) => job.id === id) || this.archivedReprints[id];
+    if (!original) throw fail('This print queue item is no longer available.', 404);
+    if (!canReprint(original)) {
+      throw fail('Reprint requires a sent label with its original printer data.', 409);
+    }
+    const { jtcNo, sourceJtc, location, options, target, queueKey, splitPart, workOrderQty, qrTags, tspl } = structuredClone(original);
+    this.lane(queueKey, target);
+    this.jobs.push({ id: ++this.seq, jtcNo, sourceJtc, location, options, target, queueKey,
+      splitPart, workOrderQty, qrTags, tspl, reprintOf: id, status: 'queued', error: null, at: Date.now() });
+    this.persist();
+    this.kick();
+  }
+  archivedReprintInfo(id) {
+    const original = this.archivedReprints[id];
+    if (!original) return undefined;
+    return { id, jtcNo: original.jtcNo, splitPart: original.splitPart,
+      printerName: original.target.printerName, canReprint: true };
+  }
   list() {
     const keys = new Set(this.jobs.map((j) => j.queueKey));
     return { paused: [...keys].some((key) => this.lanes[key]?.paused), printing: this.workers.size > 0,
@@ -74,7 +104,9 @@ class PrintQueue {
       jobs: this.jobs.map((j) => ({ id: j.id, jtcNo: j.jtcNo, sourceJtc: j.sourceJtc || null,
         location: j.location, queueKey: j.queueKey, printerId: j.target.printerId || null,
         printerName: j.target.printerName || this.lanes[j.queueKey]?.name,
-        splitPart: j.splitPart, workOrderQty: j.workOrderQty, status: j.status, error: j.error || null })) };
+        splitPart: j.splitPart, workOrderQty: j.workOrderQty, reprintOf: j.reprintOf,
+        canReprint: canReprint(j),
+        protectedFromClear: protectedFromClear(j), status: j.status, error: j.error || null })) };
   }
   selected(key) {
     if (key && !this.lanes[key]) throw fail('Printer queue no longer exists. Refresh the page.', 404);
@@ -89,24 +121,42 @@ class PrintQueue {
   }
   mutateRemoval(predicate) {
     this.assertWritable();
+    if (this.jobs.some((j) => predicate(j) && protectedFromClear(j))) {
+      throw fail('This queue has Work Order labels that still need to be sent or retried.', 409);
+    }
     if (this.jobs.some((j) => predicate(j) && pending(j) && this.workers.has(j.queueKey))) throw fail('Pause the printer and wait for the current send to finish first.', 409);
     if (this.jobs.some((j) => predicate(j) && ['submitting', 'printing'].includes(j.status))) throw fail('Check this in-flight job before removing it. Resolve its outcome first.', 409);
-    this.jobs = this.jobs.filter((j) => !predicate(j));
+    this.discardJobs(predicate);
     for (const lane of Object.values(this.lanes)) if (!this.jobs.some((j) => j.queueKey === lane.key && pending(j))) lane.paused = false;
     this.persist();
   }
+  discardJobs(predicate) {
+    this.jobs = this.jobs.filter((job) => {
+      if (!predicate(job)) return true;
+      // Pair cards retain the original job ID after the delivery row is removed.
+      if (job.splitPart && !job.reprintOf && canReprint(job)) this.archivedReprints[job.id] = job;
+      return false;
+    });
+  }
   remove(id) { this.mutateRemoval((j) => j.id === Number(id)); }
-  clearFinished(key) { const keys = this.selected(key); this.mutateRemoval((j) => keys.includes(j.queueKey) && !pending(j)); }
+  clearFinished(key) {
+    const keys = this.selected(key);
+    this.mutateRemoval((j) => keys.includes(j.queueKey) && !pending(j) && !protectedFromClear(j));
+  }
   clearAll(key) { const keys = this.selected(key); this.mutateRemoval((j) => keys.includes(j.queueKey)); }
   resolve(id, decision) {
     this.assertWritable();
     const job = this.jobs.find((j) => j.id === Number(id));
-    const failedWorkOrder = (job?.splitPart || job?.workOrderQty != null) && job.status === 'error' && decision === 'retry';
+    const failedWorkOrder = isWorkOrder(job) && job.status === 'error' && decision === 'retry';
     if (!job || (job.status !== 'review' && !failedWorkOrder)) throw fail('This job does not need outcome review.', 409);
     if (!['sent', 'retry'].includes(decision)) throw fail('Choose sent or retry');
     job.error = null;
     if (decision === 'sent') job.status = 'done';
-    else { job.status = 'queued'; job.submissionId = null; job.agentJobId = null; job.tspl = null; job.submissionAt = null; this.lanes[job.queueKey].paused = true; }
+    else {
+      job.status = 'queued'; job.submissionId = null; job.agentJobId = null; job.submissionAt = null;
+      if (!job.reprintOf) job.tspl = null;
+      this.lanes[job.queueKey].paused = true;
+    }
     this.persist();
   }
   pendingJobs() { return this.jobs.filter(pending); }
@@ -139,7 +189,7 @@ class PrintQueue {
         this.persist(); return 'move'; // restart under the canonical printer lock
       } catch (e) { return this.hold(job, e.message); }
     }
-    if (job.status === 'queued') {
+    if (job.status === 'queued' && !job.reprintOf) {
       let record;
       try {
         record = await this.db.getOne(job.jtcNo);
@@ -153,6 +203,8 @@ class PrintQueue {
         const template = await this.getTemplate(job.options.templateId);
         job.tspl = this.renderTspl(template, this.mapRecordToFields(record, job.options.templateId, job.qrTags), { ...job.options, splitPart: job.splitPart });
       } catch (e) { job.status = 'error'; job.error = 'Render failed: ' + e.message; this.persist(); return 'continue'; }
+    }
+    if (job.status === 'queued') {
       try { await this.agent.validateTarget(job.target); await this.checkReady(job.target); }
       catch (e) { return this.hold(job, e.message); }
       if (this.lanes[job.queueKey].paused || this.stopped) return 'pause';
@@ -193,9 +245,9 @@ class PrintQueue {
         catch (e) { return this.hold(job, e.message + '. Resume will check the existing spool job.'); }
         if (typeof status.queueDepth !== 'number' || status.queueDepth === 0) {
           job.status = 'done'; job.error = null;
-          const finished = this.jobs.filter((j) => !pending(j));
+          const finished = this.jobs.filter((j) => !pending(j) && !protectedFromClear(j));
           const expired = new Set(finished.slice(0, -15));
-          this.jobs = this.jobs.filter((j) => !expired.has(j)); this.persist();
+          this.discardJobs((j) => expired.has(j)); this.persist();
           await delay(this.gapMs); return 'continue';
         }
         if (Date.now() >= deadline) return this.hold(job, 'The label is still in the Windows spooler. Check the printer, then Resume.');

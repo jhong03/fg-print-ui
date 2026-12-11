@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>JTC Lookup</title>
-  <link rel="stylesheet" href="styles.css?v=28" />
+  <link rel="stylesheet" href="styles.css?v=37" />
 </head>
 <body>
   <main class="page">
@@ -13,6 +13,11 @@
     <div class="tabs tabs--master" id="masterTabs" role="tablist" aria-label="Label group" hidden></div>
     <div class="tabs" id="tabs" role="tablist" aria-label="Print destination" hidden></div>
     <div class="mode-toggle" id="modeToggle" role="group" aria-label="K2VG mode" hidden></div>
+
+    <section class="operator-guide" id="operatorGuide" aria-label="Printing steps" hidden>
+      <ol id="operatorSteps" role="list"></ol>
+      <p id="operatorInstruction" role="status"></p>
+    </section>
 
     <!-- Search / scan -->
     <section class="search" id="searchArea">
@@ -34,9 +39,16 @@
       <p id="status" class="status" role="status"></p>
     </section>
 
-    <!-- QR binding gate (phase 2): shown only on requireQrBinding tabs. Placed high
-         up — right under the JTC field — so operators can't miss the scan step. The
-         Work Order label releases to the print queue only after both tags scan. -->
+    <section class="label operator-preview" id="label" aria-labelledby="previewTitle" hidden>
+      <div class="operator-preview__head">
+        <strong id="previewTitle">Label preview</strong>
+        <button id="previewSize" class="btn btn--sm btn--ghost" type="button" aria-controls="labelMount">Enlarge</button>
+      </div>
+      <div id="labelMount" class="labelmount"></div>
+      <p id="previewNote" class="previewnote" hidden></p>
+    </section>
+
+    <!-- QR binding gate -->
     <section class="binding" id="bindingPanel" hidden>
       <div class="binding__head">
         <span id="bindingTitle" class="binding__title">QR binding required</span>
@@ -60,7 +72,11 @@
         <p id="splitTotalNote" class="binding__note"></p>
       </form>
       <ul id="bindingList" class="binding__list"></ul>
+      <button id="completedBindingsToggle" class="btn btn--sm btn--ghost binding__completed-toggle"
+        type="button" aria-expanded="false" aria-controls="completedBindings" hidden></button>
+      <ul id="completedBindings" class="binding__list" aria-label="Completed QR bindings" hidden></ul>
       <p id="bindingError" class="binding__error" role="alert" hidden></p>
+      <p id="bindingReprintStatus" class="status" role="status" hidden></p>
       <p id="bindingNote" class="binding__note">Scan this workcell's <b class="dot dot--green">Green (Start)</b> and <b class="dot dot--red">Red (End)</b> QR tags to release the label. Wrong tag? It's rejected — just scan the correct one.</p>
     </section>
 
@@ -68,11 +84,6 @@
     <section class="stage" id="stage">
       <div class="empty" id="emptyState">
         <p>Select a JTC number to view its job details.</p>
-      </div>
-
-      <div class="label" id="label" hidden>
-        <div id="labelMount" class="labelmount"></div>
-        <p id="previewNote" class="previewnote" hidden></p>
       </div>
 
       <div class="actions" id="actions" hidden>
@@ -107,13 +118,18 @@
       <select id="queuePrinter" class="queue-printer-select" aria-label="Printer queue"></select>
       <span id="autoState" class="queue__auto" hidden></span>
       <p id="queueBanner" class="queue__banner" hidden></p>
+      <p id="queueReprintStatus" class="status" role="status" hidden></p>
       <ul id="queueList" class="queue__list"></ul>
       <p class="queue__note">"Sent to printer" means the label was handed to the printer — confirm it physically came out (the printer can't report out-of-labels).</p>
     </section>
   </main>
+  <div class="operator-scroll-tools">
+    <span id="scrollCountdown" class="operator-scroll-countdown" hidden></span>
+    <button id="showOperatorPreview" class="btn btn--sm btn--ghost" type="button" aria-controls="label" hidden>Show preview</button>
+  </div>
 
   <script src="/vendor/JsBarcode.all.min.js"></script>
   <script src="labelPreview.js?v=21"></script>
-  <script src="app.js?v=40"></script>
+  <script src="app.js?v=50"></script>
 </body>
 </html>

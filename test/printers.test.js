@@ -214,6 +214,36 @@ test('clearing a queue during label preparation cannot orphan a later hardware s
   assert.equal(f.calls.length, 0);
 });
 
+test('queue clearing preserves waiting and retryable Work Order labels', async (t) => {
+  const f = fixture(t);
+  const first = f.queue.add('split-work-order', 'a', null, { splitPart: { number: 1, qty: 25 } });
+  const key = f.queue.jobs[0].queueKey;
+  f.queue.pause(key);
+  await until(() => !f.queue.workers.size);
+  assert.throws(() => f.queue.clearAll(key), /still need to be sent or retried/);
+  assert.throws(() => f.queue.remove(first.id), /still need to be sent or retried/);
+  f.queue.clearFinished(key);
+  assert.equal(f.queue.jobs[0].id, first.id);
+  assert.equal(f.calls.length, 0);
+
+  f.queue.resume(key);
+  await until(() => f.queue.jobs[0].status === 'done');
+  assert.equal(f.queue.list().jobs[0].canReprint, true);
+  const renderTspl = f.queue.renderTspl;
+  f.queue.renderTspl = () => { throw new Error('Template unavailable'); };
+  const second = f.queue.add('single-work-order', 'a', null, { workOrderQty: 50 });
+  await until(() => f.queue.jobs.find((job) => job.id === second.id)?.status === 'error');
+  const lane = f.queue.jobs.find((job) => job.id === second.id).queueKey;
+  assert.throws(() => f.queue.clearAll(lane), /still need to be sent or retried/);
+  f.queue.clearFinished(lane);
+  assert.deepEqual(f.queue.jobs.map((job) => job.id), [second.id]);
+  f.queue.renderTspl = renderTspl;
+  f.queue.resolve(second.id, 'retry');
+  f.queue.resume(lane);
+  await until(() => f.queue.jobs[0]?.status === 'done');
+  assert.equal(f.queue.list().jobs[0].canReprint, true);
+});
+
 test('Settings API protects access and rejects assigning receipt printers to TSPL labels', async (t) => {
   const settings = new PrinterSettings(path.join(testRoot, 'api-settings.json'));
   const config = { agentId: 'test', localHttpPort: 9000, printers: [{ id: 'a', name: 'Labels', enabled: true, protocol: 'tspl' }, { id: 'r', name: 'Receipt', enabled: true, protocol: 'escpos' }] };

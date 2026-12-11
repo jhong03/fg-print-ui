@@ -475,7 +475,7 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
       if (qaDir) await page.screenshot({ path: path.join(qaDir, 'sidebar-auto-print-mobile.png'), fullPage: true });
       await page.close();
     });
-    await t.test('split WO labels persist between pairs, render separate quantities and retry individually', async () => {
+    await t.test('split WO labels persist between pairs, render separate quantities, reprint and retry individually', async () => {
       const config = (await api('/api/settings/locations')).body;
       const split = { id: 'split', name: 'Split WO', group: 'QA', templateId: '1', requireQrBinding: true, weldingToPainting: true, splitWoLabels: true, processCodePrepend: 'SB', upright: false };
       const custom = { ...split, id: 'custom-split', name: 'Custom split WO', templateId: '14', upright: true };
@@ -513,6 +513,32 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         await page.locator('[aria-current="step"]').getByText('Pair 1 of 2', { exact: true }).waitFor();
         await page.locator('.b-pair--scanning').getByText('Scan now', { exact: true }).waitFor();
         await page.locator('#labelMount').getByText('1 OF 2', { exact: true }).waitFor();
+        await page.locator('#operatorSteps [aria-current="step"]').getByText('Bind Pair 1').waitFor();
+        assert.deepEqual(await page.locator('#operatorSteps .operator-step__number').allTextContents(), ['1', '2', '3', '4']);
+        await page.locator('.b-pair.operator-current').getByText('Pair 1 of 2').waitFor();
+        assert.equal(await page.getByRole('button', { name: 'Reprint Pair 1', exact: true }).isDisabled(), true);
+        assert.equal(await page.getByRole('button', { name: 'Reprint Pair 2', exact: true }).isDisabled(), true);
+        await page.getByRole('button', { name: 'Enlarge', exact: true }).click();
+        assert.equal(await page.locator('#label.operator-preview--expanded').count(), 1);
+        await page.getByRole('button', { name: 'Compact', exact: true }).click();
+        await page.setViewportSize({ width: 390, height: 340 });
+        await page.evaluate(() => window.scrollTo(0, 0));
+        assert.equal(await page.evaluate(() => window.scrollY), 0);
+        await page.locator('#scrollCountdown').getByText(/Auto-scroll in [1-4]s/).waitFor();
+        await page.waitForFunction(() => {
+          const rect = document.querySelector('.b-pair.operator-current')?.getBoundingClientRect();
+          return rect && rect.top >= 0 && rect.bottom <= innerHeight;
+        }, null, { timeout: 8000 });
+        assert.equal(await page.locator('#scrollCountdown').isHidden(), true);
+        await page.getByRole('button', { name: 'Show preview', exact: true }).click();
+        await page.locator('#label.operator-preview--expanded').waitFor();
+        assert.equal(await page.locator('#scrollCountdown').isHidden(), true);
+        await page.setViewportSize({ width: 1000, height: 740 });
+        await page.getByRole('button', { name: 'Compact', exact: true }).click();
+        await page.waitForFunction(() => ['#label', '.b-pair.operator-current'].every((selector) => {
+          const rect = document.querySelector(selector)?.getBoundingClientRect();
+          return rect && rect.top >= 0 && rect.bottom <= innerHeight;
+        }), null, { timeout: 8000 });
         assert.equal(await page.getByLabel('Part 1 quantity').inputValue(), '23');
         assert.equal(await page.locator('#splitQuantityTwo').innerText(), '23');
         assert.equal(await page.locator('#splitTotalNote').innerText(), 'Job total: 46.');
@@ -550,6 +576,8 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         const currentPair = page.locator('[aria-current="step"]');
         await currentPair.getByText('Pair 2 of 2', { exact: true }).waitFor();
         await currentPair.getByText('Scan now', { exact: true }).waitFor();
+        await page.locator('#operatorSteps [aria-current="step"]').getByText('Bind Pair 2').waitFor();
+        await page.locator('#operatorInstruction').getByText('Scan Red End.', { exact: false }).waitFor();
         const firstPair = page.locator('.b-pair').filter({ hasText: 'Pair 1 of 2' });
         await firstPair.getByText('Bind complete', { exact: true }).waitFor();
         await firstPair.locator('.b-pill--green').getByText('0101', { exact: true }).waitFor();
@@ -571,6 +599,8 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         const input = page.locator('#jtcInput');
         await input.fill('2201'); await input.press('Enter');
         await page.locator('#bindingState').getByText('Bind complete', { exact: true }).waitFor();
+        await page.locator('#operatorSteps [aria-current="step"]').getByText('Scan JTC', { exact: true }).waitFor();
+        await page.locator('#operatorInstruction').getByText('Labels queued. Scan or select the next JTC.', { exact: true }).waitFor();
         await page.locator('#labelMount').getByText('End QR: 2201', { exact: true }).waitFor();
         assert.equal(await page.locator('.b-pair').getByText('Bind complete', { exact: true }).count(), 2);
         assert.equal(await page.locator('.b-pair--scanning').count(), 0);
@@ -581,6 +611,16 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         await secondPair.locator('.b-pill--red').getByText('2201', { exact: true }).waitFor();
         await page.locator('#labelMount').getByText('Start QR: 0101', { exact: true }).waitFor();
 
+        await page.getByRole('button', { name: 'Clear', exact: true }).click();
+        const showCompleted = page.getByRole('button', { name: 'Show completed (1)', exact: true });
+        await showCompleted.waitFor();
+        assert.equal(await page.locator('#completedBindings').isHidden(), true);
+        assert.equal(await page.locator('#bindingList .b-pair').count(), 0);
+        await showCompleted.click();
+        await page.locator('#completedBindings').getByRole('button', { name: /both pairs queued/ }).click();
+        await page.getByRole('button', { name: 'Preview Pair 1', exact: true }).waitFor();
+        assert.equal(await page.locator('#completedBindings').isHidden(), true);
+
         await page.close();
       } else {
         assert.equal((await callBinding('scan', id, 2, '2201')).body.ok, true);
@@ -588,10 +628,57 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
       }
       await until(async () => (await printJobs()).length === 2 && (await printJobs()).every((j) => j.status === 'done'));
       assert.deepEqual((await printJobs()).map((j) => j.splitPart), [{ number: 1, qty: 23 }, { number: 2, qty: 23 }]);
+      const sent = (await printJobs())[0];
+      const printerLabels = labels.find((items) => items.some((bytes) => bytes.includes(woLine) && bytes.includes('"1 OF 2"')));
+      assert.ok(printerLabels);
+      const exactLabel = printerLabels.find((bytes) => bytes.includes(woLine) && bytes.includes('"1 OF 2"'));
+      const previousCount = printerLabels.length;
+      assert.equal((await api('/api/queue/reprint', { id: 999999 })).status, 404);
+      assert.equal((await api('/api/queue/clear', { queueKey: sent.queueKey })).status, 200);
+      assert.equal((await printJobs()).length, 0);
+      await stopService(uiProcess);
+      uiProcess = startUi();
+      await until(async () => { if (uiProcess.exited) throw new Error(uiProcess.logs); try { return (await fetch(base + '/api/config')).ok; } catch { return false; } });
+      assert.equal((await bindings())[0].parts[0].archivedReprint.id, sent.id);
+      if (chromium) {
+        const reprintPage = await browser.newPage();
+        await reprintPage.goto(base + '/');
+        await reprintPage.getByRole('tab', { name: 'QA', exact: true }).click();
+        await reprintPage.getByRole('tab', { name: 'Split WO', exact: true }).click();
+        reprintPage.once('dialog', (dialog) => dialog.accept());
+        await reprintPage.getByRole('button', { name: 'Reprint Pair 1', exact: true }).click();
+        await reprintPage.locator('#bindingReprintStatus').getByText('Reprint queued for', { exact: false }).waitFor();
+        await reprintPage.close();
+      } else {
+        assert.equal((await api('/api/queue/reprint', { id: sent.id })).status, 200);
+      }
+      await until(async () => (await printJobs()).some((job) => job.reprintOf === sent.id && job.status === 'done'));
+      assert.equal(printerLabels.length, previousCount + 1);
+      assert.deepEqual(printerLabels.at(-1), exactLabel);
+      assert.equal((await bindings())[0].parts[0].printJobId, sent.id);
       assert.equal((await callBinding('scan', id, 2, '2203')).body.ok, false);
       assert.equal((await callBinding('remove', id)).status, 200);
-      assert.equal((await stage()).status, 409);
-      assert.equal((await stage('split', '*j91001')).status, 409);
+      assert.equal((await bindings()).length, 0);
+      const reopened = await stage();
+      assert.equal(reopened.status, 200);
+      assert.equal(reopened.body.id, id);
+      assert.equal(reopened.body.alreadyQueued, true);
+      if (chromium) {
+        assert.equal((await callBinding('remove', id)).status, 200);
+        const reopenPage = await browser.newPage();
+        await reopenPage.goto(base + '/');
+        await reopenPage.getByRole('tab', { name: 'QA', exact: true }).click();
+        await reopenPage.getByRole('tab', { name: 'Split WO', exact: true }).click();
+        const jtcInput = reopenPage.locator('#jtcInput');
+        await jtcInput.fill('*j91001');
+        await jtcInput.press('Enter');
+        await reopenPage.getByText('Work Order reopened. Its labels were already queued.', { exact: true }).waitFor();
+        await reopenPage.locator('#labelMount').getByText('2 OF 2', { exact: true }).waitFor();
+        await reopenPage.close();
+      }
+      assert.equal((await stage('split', '*j91001')).body.id, id);
+      assert.equal((await bindings())[0].parts[0].printJobId, sent.id);
+      assert.equal((await printJobs()).length, 1);
 
       const location = custom.id;
       const customId = (await stage(location)).body.id;
@@ -666,8 +753,8 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
       await api('/api/queue/resume', { queueKey: two.queueKey });
       await until(async () => (await printJobs(location))[1].status === 'done');
       const printed = labels.flat().map((b) => b.toString()).filter((s) => /"[12] OF 2"/.test(s));
-      assert.equal(printed.length, 4);
-      assert.equal(printed.filter((s) => s.includes(woLine) && s.includes(jtcLine)).length, 2);
+      assert.equal(printed.length, 5);
+      assert.equal(printed.filter((s) => s.includes(woLine) && s.includes(jtcLine)).length, 3);
       const splitLabels = printed.filter((s) => s.includes(woLine));
       for (const [part, tag] of [[1, '0101'], [2, '2102']]) {
         const text = splitLabels.find((s) => s.includes(`"${part} OF 2"`));

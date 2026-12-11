@@ -118,7 +118,9 @@ function list(location) {
       ...(j.parts?.length === 2 ? {
         currentPart: j.parts.find((part) => part.printJobId == null)?.number ?? null,
         splitEditable: editable,
-        parts: j.parts.map(({ number, qty, startTag, endTag, printJobId }) => ({ number, qty, startTag, endTag, printJobId })),
+        parts: j.parts.map(({ number, qty, startTag, endTag, printJobId }) => ({
+          number, qty, startTag, endTag, printJobId, archivedReprint: printQueue.archivedReprintInfo(printJobId),
+        })),
       } : {}),
       active: j.id === activeId,
     };
@@ -129,7 +131,7 @@ function list(location) {
 // Stage a job for binding. Deduped by paintingJtc+location so the auto-trigger and
 // a manual scan of the same JTC don't create two rows. Returns the (existing or
 // new) item's public shape.
-function add(paintingJtc, location, sourceJtc, bindingMode, loc, jobQuantity) {
+function add(paintingJtc, location, sourceJtc, bindingMode, loc, jobQuantity, { reopenCompleted = false } = {}) {
   const jtc = String(paintingJtc || '').trim();
   const mode = bindingMode === 'rework' ? 'rework' : 'normal';
   const existing = jobs.find((j) =>
@@ -139,6 +141,10 @@ function add(paintingJtc, location, sourceJtc, bindingMode, loc, jobQuantity) {
     (!j.printed || j.parts)
   );
   if (existing?.dismissed) {
+    if (reopenCompleted) {
+      replaceJob(existing, { dismissed: false });
+      return list(location).find((job) => job.id === existing.id);
+    }
     throw Object.assign(fail('The Work Order labels for this Painting job were already queued. Check the print queue.', 409),
       { code: 'WORK_ORDER_ALREADY_QUEUED' });
   }

@@ -335,6 +335,139 @@ html, body {
   border-radius: var(--radius);
 }
 
+.operator-guide {
+  margin: 16px 0;
+}
+.operator-guide ol {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.operator-guide li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 7px 8px;
+  border: 1px solid #c9d2df;
+  border-radius: 9px;
+  background: #fff;
+  color: #354358;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+.operator-step__number {
+  display: grid;
+  flex: 0 0 26px;
+  height: 26px;
+  place-items: center;
+  border-radius: 50%;
+  background: #e9eef5;
+  color: #30445e;
+  font-size: 14px;
+  font-weight: 800;
+}
+.operator-guide li[aria-current="step"] {
+  background: linear-gradient(135deg, #123984, #184db4);
+  border-color: #123984;
+  outline: 2px solid #2860a1;
+  outline-offset: 1px;
+  box-shadow: 0 4px 10px #153c8c40;
+  color: #fff;
+  font-weight: 750;
+}
+.operator-guide li[aria-current="step"] .operator-step__number {
+  background: #fff;
+  color: #123984;
+}
+.operator-guide .operator-step--done {
+  background: #eaf5ee;
+  border-color: #b1d2bf;
+  color: #214b36;
+}
+.operator-step--done .operator-step__number {
+  background: #286348;
+  color: #fff;
+}
+.operator-guide p {
+  margin: 10px 0 0;
+  padding: 6px 10px;
+  border-inline-start: 3px solid #184db4;
+  border-radius: 0 6px 6px 0;
+  background: #edf3ff;
+  color: #173764;
+  font-size: 14px;
+  font-weight: 650;
+}
+@media (max-width: 520px) {
+  .operator-guide ol {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.operator-current, #jtcInput.operator-current { outline: 2px solid #233f68; outline-offset: 2px; }
+.b-pair.operator-current { box-shadow: none; }
+
+.operator-preview {
+  margin: 12px auto;
+  width: min(100%, 360px);
+}
+.operator-preview--expanded { width: 100%; }
+.operator-preview__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.operator-scroll-tools {
+  position: fixed;
+  z-index: 10;
+  inset-inline-end: 12px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.operator-scroll-countdown,
+.operator-scroll-tools .btn {
+  background: #fff;
+  border: 1px solid #c9d2df;
+  border-radius: 6px;
+  color: #173764;
+  box-shadow: 0 2px 6px #172b4b26;
+  font-size: 12px;
+}
+.operator-scroll-countdown {
+  padding: 4px 7px;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .operator-scroll-countdown {
+    animation: scroll-countdown-pulse 1.5s ease-in-out infinite;
+  }
+  .operator-current, .operator-guide li[aria-current="step"] {
+    animation: operator-outline-pulse 2200ms ease-in-out var(--outline-pulse-delay, 0ms) infinite;
+  }
+}
+@keyframes scroll-countdown-pulse {
+  50% {
+    background-color: #edf3ff;
+    box-shadow: 0 0 0 3px #3073d527, 0 2px 6px #172b4b26;
+  }
+}
+@keyframes operator-outline-pulse {
+  0%, 100% { outline-color: #233f68; }
+  50% { outline-color: #3e94ff; }
+}
+.operator-scroll-tools .btn { pointer-events: auto; }
+
 /* ---- Label preview (drawn to scale from the template geometry) ---- */
 .label {
   color: #000;
@@ -425,6 +558,7 @@ html, body {
 .binding__split-fields output { display: block; width: 7em; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font: 600 14px var(--sans); }
 .binding__split-fields input { background: var(--surface); }
 .binding__list { list-style: none; margin: 12px 0 0; padding: 0; }
+.binding__completed-toggle { margin-top: 10px; }
 .b-item {
   display: flex;
   flex-wrap: wrap;
@@ -480,7 +614,8 @@ html, body {
   color: #fff;
   font-weight: 700;
 }
-.b-pair__preview { padding: 5px 8px; font-size: 13px; }
+.b-pair__actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.b-pair__actions .btn { padding: 5px 8px; font-size: 13px; }
 .b-pair__preview[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .b-pill {
   display: inline-flex;
@@ -578,6 +713,8 @@ html, body {
   html, body { background: #fff; }
   .page { max-width: none; padding: 0; margin: 0; }
   .search, .actions, .empty, .tspl, .binding { display: none !important; }
+  .operator-guide, .operator-preview__head, .operator-scroll-tools { display: none !important; }
+  .operator-preview { width: 100%; margin: 0; }
   .label {
     border: none;
     border-radius: 0;
