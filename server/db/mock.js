@@ -121,7 +121,7 @@ const RECORDS = [
   },
 ];
 
-async function search(term, models, doneOnly, toLocation) {
+async function search(term, models, doneOnly, toLocation, { before = null, limit = 20 } = {}) {
   const q = term.toLowerCase();
   // Model filter mirrors mssql: when the calling tab has models, only its models
   // surface. Empty/absent = all.
@@ -129,12 +129,14 @@ async function search(term, models, doneOnly, toLocation) {
     ? new Set(models.map((m) => String(m).trim().toUpperCase()))
     : null;
   return RECORDS
-    .filter((r) => r.jtcNo.toLowerCase().includes(q))
+    .filter((r) => r.jtcNo.toLowerCase().includes(q) || String(r.jobId).includes(q))
     .filter((r) => !set || set.has(String(r.model || '').trim().toUpperCase()))
     .filter((r) => !doneOnly || r.actualEnd)   // FG-Sticker tabs: completed jobs only
     .filter((r) => !Number.isInteger(toLocation) || r.toLocationId === toLocation)
-    .slice(0, 20)
-    .map((r) => ({ jtcNo: r.jtcNo, partName: r.partName }));
+    .filter((r) => before === null || r.jobId < before)
+    .sort((a, b) => b.jobId - a.jobId)
+    .slice(0, limit)
+    .map((r) => ({ jtcNo: r.jtcNo, partName: r.partName, searchId: r.jobId }));
 }
 
 // Matches the JTC No (OrderNumber) OR the Job.Id, like the real mssql getOne —

@@ -256,6 +256,7 @@ html, body {
 .search__box { position: relative; }
 
 #jtcInput {
+  min-width: 0;
   width: 100%;
   padding: 16px 18px;
   font-size: 1.25rem;
@@ -274,19 +275,27 @@ html, body {
 }
 
 /* Suggestions dropdown */
-.suggestions {
+.jtc-picker {
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
   right: 0;
-  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 208px;
+  grid-template-areas: "jobs keypad";
+  gap: 8px;
   padding: 6px;
-  list-style: none;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
   z-index: 10;
+}
+.suggestions {
+  grid-area: jobs;
+  margin: 0;
+  padding: 0;
+  list-style: none;
   max-height: 320px;
   overflow-y: auto;
 }
@@ -315,6 +324,36 @@ html, body {
   padding: 14px;
   color: var(--ink-soft);
   cursor: default;
+}
+.suggestions .s-more {
+  color: var(--accent);
+  font-weight: 650;
+}
+.suggestions .s-jtc { overflow-wrap: anywhere; }
+.jtc-keypad {
+  grid-area: keypad;
+  align-self: start;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.jtc-keypad .btn {
+  min-height: 44px;
+  padding: 4px;
+  font-size: 1rem;
+  touch-action: manipulation;
+}
+.jtc-keypad .jtc-keypad__edit { font-size: 0.8rem; }
+@media (max-width: 520px) {
+  .jtc-picker {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "keypad" "jobs";
+  }
+  .suggestions { max-height: min(320px, 34dvh); }
 }
 
 .status {

@@ -2,6 +2,8 @@
 
 // ---- Elements -------------------------------------------------------------
 const input = document.getElementById('jtcInput');
+const jtcPicker = document.getElementById('jtcPicker');
+const jtcKeypad = document.getElementById('jtcKeypad');
 const suggestions = document.getElementById('suggestions');
 const statusEl = document.getElementById('status');
 const emptyState = document.getElementById('emptyState');
@@ -28,6 +30,7 @@ const showOperatorPreview = document.getElementById('showOperatorPreview');
 
 let activeIndex = -1;   // highlighted suggestion for keyboard nav
 let currentList = [];   // current suggestion data
+let suggestionRequest = 0;
 let debounceTimer = null;
 
 // ---- Setup ----------------------------------------------------------------
@@ -230,6 +233,7 @@ function selectLocation(loc) {
   const resetPreview = hasBindingGate() || hasBindingGate(loc);
   currentLocation = loc;
   locationEpoch++;
+  hideSuggestions();
   manualJobQueued = false;
   clearTimeout(stageScrollTimer);
   setPreviewExpanded(false);
@@ -290,20 +294,36 @@ function openSuggestionsOnTap() {
   if (suppressTapDropdown) return;   // guard: a programmatic focus/select, not a tap
   const q = input.value.trim();
   input.select();               // select any existing text so a scan/tap replaces it
-  if (q) runSearch(q); else showRecent();
+  clearTimeout(debounceTimer);
+  showSuggestionMessage('Searching…');
+  runSearch(q);
 }
 input.addEventListener('click', openSuggestionsOnTap);
 
-// Empty-query search = the most recent JTCs for this tab's model, to tap from.
-async function showRecent() {
-  try {
-    const res = await fetch('/api/jtc/search?q=' + locQuery());
-    if (!res.ok) return;
-    const rows = await res.json();
-    // Only show if the operator is still on an empty field (didn't scan/type since).
-    if (document.activeElement === input && !input.value.trim()) renderSuggestions(rows);
-  } catch (_) { /* transient; a later tap retries */ }
-}
+jtcKeypad.addEventListener('mousedown', (event) => {
+  if (event.target.closest('[data-jtc-key]')) event.preventDefault();
+});
+jtcKeypad.addEventListener('click', (event) => {
+  const key = event.target.closest('[data-jtc-key]')?.dataset.jtcKey;
+  if (key == null) return;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? start;
+  if (key === 'clear') input.value = '';
+  else if (key === 'backspace') input.setRangeText('', start === end ? Math.max(0, start - 1) : start, end, 'end');
+  else input.setRangeText(key, start, end, 'end');
+
+  // Keypad entry filters suggestions without passing through scan detection.
+  clearTimeout(debounceTimer);
+  showSuggestionMessage('Searching…');
+  const query = input.value.trim();
+  debounceTimer = setTimeout(() => { if (!jtcPicker.hidden) runSearch(query); }, 130);
+});
+jtcKeypad.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  hideSuggestions();
+  input.focus({ preventScroll: true });
+  scheduleStageScroll(true);
+});
 
 // ---- Search / suggestions -------------------------------------------------
 input.addEventListener('input', (e) => {
@@ -314,7 +334,8 @@ input.addEventListener('input', (e) => {
   burstLen = gap < SCAN_GAP_MS ? burstLen + 1 : 1;
 
   clearTimeout(debounceTimer);
-  if (!q) { pasted = false; burstLen = 0; hideSuggestions(); return; }
+  hideSuggestions();
+  if (!q) { pasted = false; burstLen = 0; return; }
 
   const isScan = pasted || e.inputType === 'insertFromPaste' || burstLen >= SCAN_MIN_LEN;
   pasted = false;
@@ -432,37 +453,43 @@ function routeGlobalScan(v) {
   acceptScan(val).finally(() => { suppressTapDropdown = false; });
 }
 
-async function runSearch(q) {
+async function runSearch(q, before = '') {
+  const loc = currentLocation, epoch = locationEpoch;
+  const request = ++suggestionRequest;
+  const isCurrent = () => request === suggestionRequest && sameLocation(loc, epoch) && input.value.trim() === q;
   try {
-    const res = await fetch('/api/jtc/search?q=' + encodeURIComponent(q) + locQuery());
+    const cursor = before ? '&before=' + encodeURIComponent(before) : '';
+    const res = await fetch('/api/jtc/search?q=' + encodeURIComponent(q) + locQuery() + cursor);
     if (!res.ok) throw new Error('search failed');
     const rows = await res.json();
-    // Ignore stale responses if the box changed while we waited.
-    if (input.value.trim() !== q) return;
-    renderSuggestions(rows);
+    if (!isCurrent() || (!q && jtcPicker.hidden && document.activeElement !== input)) return;
+    renderSuggestions(rows, q, res.headers.get('X-JTC-Next-Cursor'), !!before);
   } catch (e) {
-    hideSuggestions();
+    if (isCurrent() && !before && !jtcPicker.hidden) showSuggestionMessage('Could not load jobs. Tap the JTC field to retry.');
   }
 }
 
-function renderSuggestions(rows) {
-  currentList = rows;
-  activeIndex = -1;
-  suggestions.innerHTML = '';
+function renderSuggestions(rows, query, nextCursor, append) {
+  if (append) {
+    suggestions.querySelector('.s-more')?.remove();
+  } else {
+    currentList = [];
+    activeIndex = -1;
+    suggestions.replaceChildren();
+    suggestions.scrollTop = 0;
+  }
+  const firstNewIndex = currentList.length;
+  currentList.push(...rows);
 
-  if (!rows.length) {
-    const li = document.createElement('li');
-    li.className = 's-empty';
-    li.textContent = 'No matching JTC';
-    suggestions.appendChild(li);
-    suggestions.hidden = false;
+  if (!currentList.length) {
+    showSuggestionMessage('No matching JTC');
     return;
   }
 
   rows.forEach((row, i) => {
     const li = document.createElement('li');
     li.setAttribute('role', 'option');
-    li.dataset.index = i;
+    li.dataset.index = firstNewIndex + i;
     li.innerHTML =
       '<span class="s-jtc"></span><span class="s-part"></span>';
     li.querySelector('.s-jtc').textContent = row.jtcNo;
@@ -473,14 +500,43 @@ function renderSuggestions(rows) {
     });
     suggestions.appendChild(li);
   });
-  suggestions.hidden = false;
+  if (nextCursor) {
+    const more = document.createElement('li');
+    more.className = 's-more';
+    more.setAttribute('role', 'option');
+    more.dataset.nextCursor = nextCursor;
+    more.textContent = 'Load more jobs';
+    more.addEventListener('mousedown', (event) => event.preventDefault());
+    more.addEventListener('click', () => void runSearch(query, nextCursor));
+    suggestions.appendChild(more);
+  }
+  jtcPicker.hidden = false;
+  if (append && activeIndex >= firstNewIndex) {
+    const options = Array.from(suggestions.querySelectorAll('[role="option"]'));
+    activeIndex = Math.min(activeIndex, options.length - 1);
+    highlight(options);
+  }
+}
+
+function resetSuggestions() {
+  suggestionRequest++;
+  suggestions.replaceChildren();
+  currentList = [];
+  activeIndex = -1;
+}
+
+function showSuggestionMessage(message) {
+  resetSuggestions();
+  const row = document.createElement('li');
+  row.className = 's-empty';
+  row.textContent = message;
+  suggestions.appendChild(row);
+  jtcPicker.hidden = false;
 }
 
 function hideSuggestions() {
-  suggestions.hidden = true;
-  suggestions.innerHTML = '';
-  currentList = [];
-  activeIndex = -1;
+  jtcPicker.hidden = true;
+  resetSuggestions();
 }
 
 // ---- Keyboard + scanner ---------------------------------------------------
@@ -504,7 +560,10 @@ input.addEventListener('keydown', (e) => {
     if (isQrToken(raw)) { bindingScan(raw); input.value = ''; return; }
     // Highlighted suggestion wins; otherwise take the raw value.
     // Barcode scanners type the whole code then send Enter — this loads it.
-    if (activeIndex >= 0 && currentList[activeIndex]) {
+    const cursor = items[activeIndex]?.dataset.nextCursor;
+    if (cursor) {
+      void runSearch(raw, cursor);
+    } else if (activeIndex >= 0 && currentList[activeIndex]) {
       selectJtc(currentList[activeIndex].jtcNo);
     } else if (raw) {
       selectJtc(raw);
@@ -766,7 +825,7 @@ clearBtn.addEventListener('click', () => {
   input.focus();
 });
 
-// Close suggestions when clicking away.
+// Close the search controls when clicking away.
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.search__box')) hideSuggestions();
 });
@@ -1723,7 +1782,7 @@ function updateStageScroll() {
   showOperatorPreview.hidden = !preview || (preview.top >= 0 && preview.bottom <= window.innerHeight);
   scrollCountdown.hidden = true;
   if (document.hidden || !stageTarget?.isConnected || splitEdit || layoutSaving || reprintsInFlight.size
-    || !suggestions.hidden || expanded || (document.activeElement === input && input.value.trim())) return;
+    || !jtcPicker.hidden || expanded || (document.activeElement === input && input.value.trim())) return;
 
   const stage = stageTarget.getBoundingClientRect();
   let top = stage.top;

@@ -12,7 +12,7 @@ const locations = require('./locations');
 const printQueue = require('./printQueue');
 const bindingQueue = require('./bindingQueue');
 const autoPrint = require('./autoPrint');
-const { isLeakTest, resolvePainting, prependProcessCode, applyWorkOrderFields, workOrderQuantity } = require('./paintingFlow');
+const { resolvePainting, prependProcessCode, applyWorkOrderFields, workOrderQuantity } = require('./paintingFlow');
 const { fail } = require('./localStore');
 const { registerSettings, localSettingsOnly } = require('./settingsRoutes');
 
@@ -89,15 +89,22 @@ app.get('/api/locations', (req, res) => {
 
 // Suggestions for the search box / scanner. GET /api/jtc/search?q=...
 app.get('/api/jtc/search', async (req, res) => {
-  const q = (req.query.q || '').trim();
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const before = req.query.before == null ? null : Number(req.query.before);
+  const limit = req.query.limit == null ? 20 : Number(req.query.limit);
+  if ((before !== null && (!Number.isSafeInteger(before) || before < 1))
+    || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+    return res.status(400).json({ error: 'Invalid JTC search page.' });
+  }
   try {
-    // Empty q is allowed: it returns the most RECENT JTCs for the tab's model, so a
-    // touchscreen operator (no keyboard) can tap one from the dropdown. Non-empty q
-    // filters as usual. Limited to the tab's models (empty list = all), and — on
-    // FG-Sticker (doneOnly) tabs — to completed jobs only.
+    // Keep suggestions within the tab's models. Exact JTC lookup and staging
+    // are handled separately so scans on Leak Test → Painting stay unrestricted.
     const loc = resolveLocation(req);
-    const rows = await db.search(q, loc.models, loc.doneOnly, loc.toLocation);
-    res.json(rows);
+    const rows = await db.search(q, loc.models, !loc.weldingToPainting && loc.doneOnly,
+      loc.weldingToPainting ? null : loc.toLocation, { before, limit: limit + 1 });
+    const page = rows.slice(0, limit);
+    if (rows.length > limit) res.set('X-JTC-Next-Cursor', String(page.at(-1).searchId));
+    res.json(page.map(({ jtcNo, partName }) => ({ jtcNo, partName })));
   } catch (err) {
     console.error('[search]', err.message);
     res.status(500).json({ error: 'Search failed. ' + err.message });
@@ -130,9 +137,9 @@ async function previewRecord(req, loc, no) {
     if (!job || job.bindingMode !== 'normal') throw fail('This QR binding is no longer available.', 404);
     const splitPart = job.parts?.find((p) => p.number === Number(req.query.part));
     if (job.parts && !splitPart) throw fail('This split label is no longer available.', 404);
-    const painting = await db.getOne(job.paintingJtc);
-    if (!painting) throw fail('Painting JTC not found.', 404);
-    const target = { ...painting };
+    const record = await db.getOne(job.paintingJtc);
+    if (!record) throw fail('JTC not found.', 404);
+    const target = { ...record };
     if (job.sourceJtc || job.labelCount != null) {
       prependProcessCode(target, loc);
       applyWorkOrderFields(target);
@@ -184,9 +191,8 @@ app.get('/api/label/model', async (req, res) => {
 
 // Queue a JTC label for printing. POST /api/print { jtcNo, location }
 // Used by both a scan (auto-queued by the front-end) and the Print Label button.
-// On a weldingToPainting tab a Leak-Test JTC resolves to its Painting parent, so
-// we enqueue the Painting JTC and remember the welding one as `sourceJtc`. A JTC
-// we can't look up is enqueued as-is (the queue surfaces the error at dispatch).
+// On a weldingToPainting tab use the linked Painting job when available, or the
+// scanned job itself. Manual intake on those tabs ignores the routing filters.
 app.post('/api/print', asyncHandler(async (req, res) => {
   const no = (req.body?.jtcNo || '').trim();
   if (!no) return res.status(400).json({ error: 'Missing jtcNo' });
@@ -197,35 +203,26 @@ app.post('/api/print', asyncHandler(async (req, res) => {
   let jobQuantity;
   try {
     record = await db.getOne(no);
-    // Model guard: a tab with a models list only handles its own model(s). A
-    // scanned/typed JTC for another model is rejected (not queued/staged) — the
-    // operator sees "not under this tab". (Matches the model-filtered search; a scan
-    // bypasses that filter, so this is the real enforcement point.) The entered
-    // (welding) JTC shares the model with its painting parent, so this is safe for
-    // the welding->painting flow too.
-    if (record && loc.models?.length) {
-      const m = String(record.model || '').trim().toUpperCase();
-      if (!loc.models.includes(m)) {
+    if (record && !loc.weldingToPainting) {
+      const model = String(record.model || '').trim().toUpperCase();
+      if (loc.models?.length && !loc.models.includes(model)) {
         return res.status(409).json({
           error: `JTC ${record.jtcNo} is model ${record.model || '—'} — not handled by this tab (${loc.name}). This station handles: ${loc.models.join(', ')}.`,
           wrongModel: true,
         });
       }
-    }
-    // Done guard: FG-Sticker (doneOnly) tabs only print COMPLETED jobs (ActualEndDate
-    // set). A scan bypasses the done-filtered search, so this is the real enforcement.
-    if (record && loc.doneOnly && !record.actualEnd) {
-      return res.status(409).json({
-        error: `JTC ${record.jtcNo} is not finished yet — this tab only prints completed jobs.`,
-        notDone: true,
-      });
-    }
-    // Location guard: a tab pinned to a stock location prints only jobs at it.
-    if (record && loc.toLocation != null && record.toLocationId !== loc.toLocation) {
-      return res.status(409).json({
-        error: `JTC ${record.jtcNo} is not at this tab's location (${loc.toLocation}) — cannot print here.`,
-        wrongLocation: true,
-      });
+      if (loc.doneOnly && !record.actualEnd) {
+        return res.status(409).json({
+          error: `JTC ${record.jtcNo} is not finished yet — this tab only prints completed jobs.`,
+          notDone: true,
+        });
+      }
+      if (loc.toLocation != null && record.toLocationId !== loc.toLocation) {
+        return res.status(409).json({
+          error: `JTC ${record.jtcNo} is not at this tab's location (${loc.toLocation}) — cannot print here.`,
+          wrongLocation: true,
+        });
+      }
     }
     if (record) {
       const t = await resolvePainting(record, loc, db);
@@ -234,16 +231,11 @@ app.post('/api/print', asyncHandler(async (req, res) => {
       jobQuantity = workOrderQuantity(t.record);
     }
   } catch (err) {
-    if (loc.splitPartOneQty != null) throw fail('Could not look up the Leak Test and Painting jobs. Try again.', 503);
+    if (loc.weldingToPainting) throw fail('Could not look up the JTC or its linked Painting job. Try again.', 503);
     console.error('[print] resolve failed, queuing as-is:', err.message);
   }
   locations.assertUnchanged(loc);
-  if (loc.splitPartOneQty != null) {
-    if (!record) throw fail('JTC not found.', 404);
-    if (!sourceJtc && isLeakTest(record.processCode)) {
-      throw fail('This Leak Test job has no linked Painting job. Scan the Painting JTC directly.', 409);
-    }
-  }
+  if (loc.weldingToPainting && !record) throw fail('JTC not found.', 404);
   // QR-gated tab: don't print — STAGE the job for binding. It reaches the print
   // queue only after the operator scans this workcell's Green + Red QR tags.
   if (loc.requireQrBinding || loc.reworkQrBinding) {

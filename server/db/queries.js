@@ -136,7 +136,7 @@ module.exports = {
     return {
       // Suggestions list. Matches a typed JTC No OR a scanned barcode (Job.Id),
       // so both surface results. GROUP BY OrderNumber dedupes when several jobs
-      // share a JTC No; TOP 20 keeps the dropdown snappy. Newest job first.
+      // share a JTC No. The grouped Job.Id is the cursor for older matches.
       // Suggestions list. `modelClause` is an optional, already-parameterised
       // "AND UPPER(spg.Code) IN (@m0,@m1,…)" the adapter injects when the tab has
       // models — so a workcell surfaces only its own model(s). Built this way (not
@@ -147,17 +147,20 @@ module.exports = {
       // `locClause` (from the adapter) is "AND j.ToLocationId = @toloc" for tabs
       // pinned to a stock location (e.g. P3 FG = 18, P3-OUTGOING). Empty otherwise.
       searchBase: (modelClause = '', doneClause = '', locClause = '') => `
-        SELECT TOP 20
+        SELECT TOP (@limit)
           j.OrderNumber AS jtcNo,
-          MAX(p.Name)   AS partName
+          MAX(p.Name)   AS partName,
+          MAX(j.Id)     AS searchId
         FROM dbo.Job j
         LEFT JOIN dbo.Product p ON p.Id = j.ProductId
         LEFT JOIN dbo.SubProductGroup spg ON spg.Id = p.SubProductGroupId
-        WHERE (j.OrderNumber LIKE @jtc OR CAST(j.Id AS varchar(20)) LIKE @jtc)
+        WHERE j.OrderNumber IS NOT NULL
+          AND (@jtc IS NULL OR j.OrderNumber LIKE @jtc OR CAST(j.Id AS varchar(20)) LIKE @jtc)
           ${modelClause}
           ${doneClause}
           ${locClause}
         GROUP BY j.OrderNumber
+        HAVING @before IS NULL OR MAX(j.Id) < @before
         ORDER BY MAX(j.Id) DESC
       `,
       // Full record for one job. @jtc may be the JTC No (OrderNumber) OR the
@@ -207,15 +210,24 @@ module.exports = {
     search: `
       SELECT
         j.ordernumber AS "jtcNo",
-        p.name        AS "partName"
+        MAX(p.name)   AS "partName",
+        MAX(j.id)     AS "searchId"
       FROM public.maps_job j
       LEFT JOIN public.maps_product p ON p.id = j.productid
-      LEFT JOIN public.jtc_maps_jp jp ON jp."jtc_orderNumber" = j.ordernumber
-      WHERE j.ordernumber ILIKE $1
-         OR jp."jtc_barcodeId"::text ILIKE $1
-      GROUP BY j.ordernumber, p.name
-      ORDER BY MAX(j.actualenddate) DESC NULLS LAST
-      LIMIT 100
+      LEFT JOIN LATERAL (
+        SELECT snapshot."jtc_PartNumber", snapshot."jtc_barcodeId"
+        FROM public.jtc_maps_jp snapshot
+        WHERE snapshot."jtc_orderNumber" = j.ordernumber
+        ORDER BY snapshot."jtc_createdAt" DESC NULLS LAST, snapshot."jtc_id" DESC
+        LIMIT 1
+      ) jp ON true
+      WHERE j.ordernumber IS NOT NULL
+        AND ($1::text IS NULL OR j.ordernumber ILIKE $1 OR jp."jtc_barcodeId"::text ILIKE $1)
+        AND (cardinality($2::text[]) = 0 OR UPPER(jp."jtc_PartNumber") = ANY($2))
+      GROUP BY j.ordernumber
+      HAVING $3::bigint IS NULL OR MAX(j.id) < $3
+      ORDER BY MAX(j.id) DESC
+      LIMIT $4
     `,
     // Full record for one job. $1 may be either the JTC No (ordernumber) or the
     // barcode id — so scanning the printed label's barcode resolves the job too.

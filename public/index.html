@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>JTC Lookup</title>
-  <link rel="stylesheet" href="styles.css?v=37" />
+  <link rel="stylesheet" href="styles.css?v=40" />
 </head>
 <body>
   <main class="page">
@@ -34,7 +34,23 @@
           placeholder="Type or scan a JTC number…"
           aria-label="JTC number"
         />
-        <ul id="suggestions" class="suggestions" role="listbox" hidden></ul>
+        <div id="jtcPicker" class="jtc-picker" hidden>
+          <div id="jtcKeypad" class="jtc-keypad" role="group" aria-label="JTC numeric keypad">
+            <button class="btn btn--ghost" type="button" data-jtc-key="1">1</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="2">2</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="3">3</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="4">4</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="5">5</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="6">6</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="7">7</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="8">8</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="9">9</button>
+            <button class="btn btn--ghost jtc-keypad__edit" type="button" data-jtc-key="clear" aria-label="Clear JTC field">Clear</button>
+            <button class="btn btn--ghost" type="button" data-jtc-key="0">0</button>
+            <button class="btn btn--ghost jtc-keypad__edit" type="button" data-jtc-key="backspace" aria-label="Backspace">⌫</button>
+          </div>
+          <ul id="suggestions" class="suggestions" role="listbox" aria-label="JTC suggestions"></ul>
+        </div>
       </div>
       <p id="status" class="status" role="status"></p>
     </section>
@@ -130,6 +146,6 @@
 
   <script src="/vendor/JsBarcode.all.min.js"></script>
   <script src="labelPreview.js?v=21"></script>
-  <script src="app.js?v=50"></script>
+  <script src="app.js?v=54"></script>
 </body>
 </html>

@@ -826,4 +826,88 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         await page.close();
       }
     });
+    await t.test('Leak Test suggestions page through the tab models while direct scans accept other models', async () => {
+      const location = 'manual-leak-test';
+      const config = (await api('/api/settings/locations')).body;
+      const label = { id: location, name: 'Manual Leak Test', group: 'QA', templateId: '1', requireQrBinding: true,
+        weldingToPainting: true, models: ['K2VG'], doneOnly: true, toLocation: 18 };
+      assert.equal((await api('/api/settings/locations', { revision: config.revision, locations: [...config.locations, label] }, 'PUT')).status, 200);
+      const input = '*j35663'; // Unfinished K0WY Leak Test job without a Painting parent or stock location.
+      const { jtcNo } = (await api('/api/jtc?no=' + encodeURIComponent(input))).body;
+      const { jtcNo: matchingJtc } = (await api('/api/jtc?no=*j91001')).body;
+      const search = await api('/api/jtc/search?location=' + location + '&q=' + encodeURIComponent(jtcNo));
+      assert.deepEqual(search.body, []);
+      const recent = await api('/api/jtc/search?location=' + location);
+      assert.ok(recent.body.some((job) => job.jtcNo === matchingJtc));
+      assert.ok(recent.body.every((job) => job.jtcNo !== jtcNo));
+      const searchUrl = base + '/api/jtc/search?location=' + location + '&limit=1';
+      const firstPage = await fetch(searchUrl);
+      const cursor = firstPage.headers.get('X-JTC-Next-Cursor');
+      assert.ok(cursor);
+      assert.deepEqual(await firstPage.json(), recent.body.slice(0, 1));
+      const secondPage = await fetch(searchUrl + '&before=' + encodeURIComponent(cursor));
+      assert.deepEqual(await secondPage.json(), recent.body.slice(1));
+      assert.equal(secondPage.headers.get('X-JTC-Next-Cursor'), null);
+      assert.equal((await api('/api/print', { jtcNo: input, location: 'fg' })).body.notDone, true);
+      assert.equal((await api('/api/print', { jtcNo: '*j999999', location })).status, 404);
+      if (chromium) {
+        const page = await browser.newPage();
+        try {
+          await page.goto(base + '/');
+          await page.getByRole('tab', { name: 'QA', exact: true }).click();
+          await page.getByRole('tab', { name: 'Manual Leak Test', exact: true }).click();
+          await page.route('**/api/jtc/search?*', (route) => {
+            const url = new URL(route.request().url());
+            url.searchParams.set('limit', '1');
+            return route.continue({ url: url.href });
+          });
+          const jtcInput = page.locator('#jtcInput');
+          const keypad = page.getByRole('group', { name: 'JTC numeric keypad' });
+          const dropdown = page.locator('#suggestions');
+          await jtcInput.click();
+          await keypad.waitFor();
+          await page.getByRole('option', { name: 'Load more jobs' }).waitFor();
+          assert.equal(await page.locator('#suggestions .s-jtc').count(), 1);
+          await jtcInput.press('ArrowDown');
+          await jtcInput.press('ArrowDown');
+          await jtcInput.press('Enter');
+          await page.locator('#suggestions .s-jtc').getByText(matchingJtc, { exact: true }).waitFor();
+          assert.equal(await page.locator('#suggestions .s-jtc').count(), 2);
+          assert.equal(await page.getByRole('option', { name: 'Load more jobs' }).count(), 0);
+          assert.equal(await page.locator('#suggestions .s-jtc').getByText(jtcNo, { exact: true }).count(), 0);
+          for (const digit of '91001') await keypad.getByRole('button', { name: digit, exact: true }).click();
+          assert.equal(await jtcInput.inputValue(), '91001');
+          await dropdown.getByText(matchingJtc, { exact: true }).waitFor();
+          const wideKeypad = await keypad.boundingBox();
+          const wideList = await dropdown.boundingBox();
+          assert.ok(wideKeypad.x >= wideList.x + wideList.width);
+          await page.setViewportSize({ width: 390, height: 850 });
+          const narrowKeypad = await keypad.boundingBox();
+          const narrowList = await dropdown.boundingBox();
+          assert.ok(narrowList.y >= narrowKeypad.y + narrowKeypad.height);
+          await keypad.getByRole('button', { name: 'Backspace' }).click();
+          assert.equal(await jtcInput.inputValue(), '9100');
+          await keypad.getByRole('button', { name: 'Clear JTC field' }).click();
+          assert.equal(await jtcInput.inputValue(), '');
+          await jtcInput.fill(input);
+          await jtcInput.press('Enter');
+          await page.locator('#bindingList .b-jtc').getByText(jtcNo, { exact: true }).waitFor();
+          assert.equal(await keypad.isHidden(), true);
+          assert.equal(await dropdown.isHidden(), true);
+        } finally {
+          await page.close();
+        }
+      }
+      const scan = await api('/api/print', { jtcNo: input, location });
+      assert.equal(scan.status, 200);
+      assert.equal(scan.body.binding, true);
+      assert.equal(scan.body.printJtc, jtcNo);
+      assert.equal(scan.body.sourceJtc, null);
+      const id = scan.body.id;
+      const binding = (await api('/api/binding?location=' + location)).body.jobs[0];
+      assert.equal(binding.splitTotal, 46);
+      const preview = await api('/api/label/model?location=' + location + '&bindingId=' + id + '&part=1&no=' + encodeURIComponent(input));
+      assert.equal(preview.body.printJtc, jtcNo);
+      assert.equal((await api('/api/binding/print', { location, id, partNumber: 1 })).body.ok, false);
+    });
   });

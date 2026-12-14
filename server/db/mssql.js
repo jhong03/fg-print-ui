@@ -70,9 +70,12 @@ function getPool() {
 // `doneOnly` (optional): when true, only completed jobs (ActualEndDate set) surface —
 // for FG-Sticker tabs. No parameter needed; it's a fixed, safe clause.
 // `toLocation` (optional): a Job.ToLocationId to pin the tab to (e.g. 18 = P3-OUTGOING).
-async function search(term, models, doneOnly, toLocation) {
+async function search(term, models, doneOnly, toLocation, { before = null, limit = 20 } = {}) {
   const pool = await getPool();
-  const req = pool.request().input('jtc', `%${term}%`);
+  const req = pool.request()
+    .input('jtc', term ? `%${term}%` : null)
+    .input('before', before)
+    .input('limit', limit);
   const list = Array.isArray(models) ? models.filter(Boolean) : [];
   let modelClause = '';
   if (list.length) {

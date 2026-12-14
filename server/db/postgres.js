@@ -36,10 +36,10 @@ function getPool() {
   return pool;
 }
 
-// `models`/`doneOnly` accepted for a uniform adapter signature but ignored here —
-// the legacy Postgres snapshot has no model / completion column to filter on.
-async function search(term, _models, _doneOnly, _toLocation) {
-  const { rows } = await getPool().query(sql.search, [`%${term}%`]);
+// The legacy adapter has never applied completion or stock-location search filters.
+async function search(term, models, _doneOnly, _toLocation, { before = null, limit = 20 } = {}) {
+  const modelNames = (models || []).map((model) => String(model).toUpperCase());
+  const { rows } = await getPool().query(sql.search, [term ? `%${term}%` : null, modelNames, before, limit]);
   return rows;
 }
 
