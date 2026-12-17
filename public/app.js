@@ -62,9 +62,9 @@ function hasBindingGate(loc = currentLocation) {
 
 function bindingInstructions(loc = currentLocation) {
   const mode = bindingModeFor(loc);
-  if (mode === 'rework') return 'Scan the Black Rework QR (03xx) to release this label.';
+  if (mode === 'rework') return 'Scan the Black Rework QR (03xx), then confirm print.';
   if (loc?.splitPartOneQty != null) return 'Choose the number of WO labels, then scan one Green Start and Red End pair for each label.';
-  if (mode === 'normal') return 'Scan the Green (Start) and Red (End) QR tags to release this label.';
+  if (mode === 'normal') return 'Scan the Green Start and Red End QR tags, then confirm print.';
   return '';
 }
 
@@ -251,6 +251,7 @@ function selectLocation(loc) {
   hideBindingError();
   bindingReprintStatus.hidden = true;
   selectedBinding = null;
+  selectedPair = null;
   showCompletedBindings = false;
   bindingPreview = null;
   renderedBindingKey = '';
@@ -263,7 +264,6 @@ function selectLocation(loc) {
   selectedBindingId = null;
   bindingCleared = false;
   lastMaxBindingId = 0;
-  bindingAutoReleaseBlockedId = null;
   renderBinding([]); // Remove the previous mode's rows and instructions while loading this one.
   refreshBinding();        // pick up the new tab's staged work (if any)
   input.focus({ preventScroll: true });
@@ -278,6 +278,7 @@ function selectLocation(loc) {
  */
 const SCAN_GAP_MS = 40;    // max ms between keystrokes to still count as a burst
 const SCAN_MIN_LEN = 4;    // a burst must be this long before it counts as a scan
+const isJtcBarcode = (value) => /^\*j\d+$/i.test(value);
 const SCAN_SETTLE_MS = 60; // wait this long for more characters before accepting
 let pasted = false;
 let burstLen = 0;
@@ -337,7 +338,8 @@ input.addEventListener('input', (e) => {
   hideSuggestions();
   if (!q) { pasted = false; burstLen = 0; return; }
 
-  const isScan = pasted || e.inputType === 'insertFromPaste' || burstLen >= SCAN_MIN_LEN;
+  const isScan = pasted || e.inputType === 'insertFromPaste' || burstLen >= SCAN_MIN_LEN
+    || (burstLen >= 3 && isJtcBarcode(q));
   pasted = false;
   debounceTimer = isScan
     ? setTimeout(() => acceptScan(q), SCAN_SETTLE_MS)
@@ -376,7 +378,7 @@ async function acceptScan(q) {
   if (!hasBindingGate()) renderLabel(record);
   // A scan queues the print hands-free — no button press. (Manual lookups still
   // wait for the Print Label button.) On a QR tab this stages for binding instead.
-  enqueuePrint(record.jtcNo || q, { fromScan: true });
+  enqueuePrint(q, { fromScan: true });
   settleAfterScan();   // blur + hide dropdown so the preview stays clear
 }
 
@@ -422,7 +424,7 @@ document.addEventListener('keydown', (e) => {
   scanLastAt = now;
 
   if (e.key === 'Enter' || e.key === 'Tab') {     // scanner terminators (either kind)
-    if (scanBuf.length >= SCAN_MIN_LEN) { e.preventDefault(); const v = scanBuf; scanBuf = ''; routeGlobalScan(v); }
+    if (scanBuf.length >= SCAN_MIN_LEN || isJtcBarcode(scanBuf)) { e.preventDefault(); const v = scanBuf; scanBuf = ''; routeGlobalScan(v); }
     else scanBuf = '';                            // empty buffer -> let Enter/Tab act normally
     return;
   }
@@ -436,7 +438,7 @@ document.addEventListener('keydown', (e) => {
   clearTimeout(scanBufTimer);
   scanBufTimer = setTimeout(() => {
     const v = scanBuf; scanBuf = '';
-    if (v.length >= SCAN_MIN_LEN) routeGlobalScan(v);
+    if (v.length >= SCAN_MIN_LEN || isJtcBarcode(v)) routeGlobalScan(v);
   }, GLOBAL_SETTLE_MS);
 });
 
@@ -555,6 +557,7 @@ input.addEventListener('keydown', (e) => {
     highlight(items);
   } else if (e.key === 'Enter') {
     e.preventDefault();
+    clearTimeout(debounceTimer);
     const raw = input.value.trim();
     // A QR tag scanned with an Enter suffix is a binding scan, not a JTC.
     if (isQrToken(raw)) { bindingScan(raw); input.value = ''; return; }
@@ -566,7 +569,8 @@ input.addEventListener('keydown', (e) => {
     } else if (activeIndex >= 0 && currentList[activeIndex]) {
       selectJtc(currentList[activeIndex].jtcNo);
     } else if (raw) {
-      selectJtc(raw);
+      if (burstLen >= SCAN_MIN_LEN || isJtcBarcode(raw)) void acceptScan(raw);
+      else selectJtc(raw);
     }
   } else if (e.key === 'Escape') {
     hideSuggestions();
@@ -612,7 +616,7 @@ async function selectJtc(jtcNo) {
     // it and lets the binding list drive the (single) preview — so don't renderLabel
     // here (that was the second, conflicting draw). Non-QR tabs render as before.
     if (hasBindingGate()) {
-      enqueuePrint(record.jtcNo, { fromScan: false });
+      enqueuePrint(jtcNo, { fromScan: false });
     } else {
       renderLabel(record);
       setStatus('');
@@ -712,7 +716,7 @@ async function enqueuePrint(jtcNo, { fromScan } = {}) {
     if (!sameLocation(loc, epoch)) { refreshQueue(); return; }
     if (!res.ok || !body.success) throw new Error(body.error || 'Could not queue');
     // QR-gated tab: the server STAGED the job instead of queuing it. Surface the
-    // task-list; nothing prints until Green + Red are scanned.
+    // task-list so the operator can bind the required QRs and confirm print.
     if (body.binding) {
       // Select the just-staged job so its (single) preview shows and scans target it.
       if (body.id != null) selectedBindingId = body.id;
@@ -723,7 +727,7 @@ async function enqueuePrint(jtcNo, { fromScan } = {}) {
     }
     const verb = fromScan ? 'Scanned & queued' : 'Queued';
     const queued = body.printJtc || jtcNo;
-    if (currentJtc === jtcNo) {
+    if (currentJtc && [jtcNo, queued, body.sourceJtc].includes(currentJtc)) {
       manualJobQueued = true;
       updateOperatorGuide();
     }
@@ -813,6 +817,7 @@ clearBtn.addEventListener('click', () => {
   if (hasBindingGate()) {
     selectedBindingId = null;
     selectedBinding = null;
+    selectedPair = null;
     bindingPreview = null;
     bindingCleared = true;
     refreshBinding();   // re-render the rows unselected
@@ -1143,11 +1148,12 @@ const splitTotalNote = document.getElementById('splitTotalNote');
 const saveSplit = document.getElementById('saveSplit');
 const cancelSplit = document.getElementById('cancelSplit');
 
-// A QR workcell tag is a bare 4-digit number (WDSS). It only MEANS a binding scan
-// on a QR-gated tab — elsewhere 4 digits are just a normal search term.
-const QR_TOKEN_RE = /^\d{4}$/;
+// Bare QR values are routed to a binding only while a job is editable.
+// The *j-prefixed job barcode always goes through exact JTC lookup.
+const QR_TOKEN_RE = /^\d[12]\d{2}$/;
 const REWORK_QR_TOKEN_RE = /^03\d{2}$/;
 function isQrToken(v) {
+  if (!selectedBinding || selectedBinding.printed) return false;
   const mode = bindingModeFor();
   const value = String(v || '').trim();
   return mode === 'rework'
@@ -1155,12 +1161,12 @@ function isQrToken(v) {
     : mode === 'normal' && QR_TOKEN_RE.test(value);
 }
 
-let bindingReleasing = false; // guards the one-shot auto-release on full binding
-let bindingAutoReleaseBlockedId = null; // stop repeated retries after a terminal binding error
+let bindingReleasing = false; // prevents a second confirmation while a print request is in flight
 let selectedBindingId = null; // which staged item the preview + scan + print target
 let bindingCleared = false;   // Clear deselects (blank preview) without touching the queue
 let lastMaxBindingId = 0;     // detect newly-staged jobs (ids ascend) to re-surface them
 let selectedBinding = null;
+let selectedPair = null;
 let showCompletedBindings = false;
 let bindingPreview = null;
 let renderedBindingKey = '';
@@ -1206,7 +1212,6 @@ workOrderLabelCount.addEventListener('change', async () => {
     if (!sameLocation(loc, epoch)) return;
     if (!res.ok) throw new Error(body.error || 'Could not change the label count.');
     bindingReadVersion++;
-    bindingAutoReleaseBlockedId = null;
     layoutSaving = null;
     hideBindingError();
     renderBinding(body.jobs);
@@ -1275,15 +1280,22 @@ function bindingPreviewQuery() {
   if (!bindingPreview) return '';
   return '&bindingId=' + bindingPreview.id + (bindingPreview.part ? '&part=' + bindingPreview.part : '');
 }
-function activeSplitPart(job) { return job?.parts?.find((part) => part.number === job.currentPart); }
+function activeSplitPart(job) {
+  if (!job?.parts) return null;
+  const chosen = selectedPair?.id === job.id
+    ? job.parts.find((part) => part.number === selectedPair.number && part.printJobId == null)
+    : null;
+  return chosen || job.parts.find((part) => part.number === job.currentPart);
+}
 
 function renderSplitPairs(job, selected, jobs) {
   const cards = document.createElement('ol');
   cards.className = 'b-pairs';
   cards.setAttribute('aria-label', 'QR pairs');
+  const active = selected ? activeSplitPart(job) : null;
 
   for (const part of job.parts) {
-    const current = selected && !job.splitNeedsRefresh && part.number === job.currentPart;
+    const current = !job.splitNeedsRefresh && part === active;
     const ready = !!(part.startTag && part.endTag);
     const card = document.createElement('li');
     card.className = 'b-pair';
@@ -1306,10 +1318,10 @@ function renderSplitPairs(job, selected, jobs) {
     status.className = 'b-pair__status';
     if (ready) status.textContent = 'Bind complete';
     else if (current) status.textContent = 'Scan now';
-    else status.textContent = job.splitNeedsRefresh ? 'Rescan JTC' : part.number === job.currentPart ? 'Waiting for scans' : 'Waiting for Pair 1';
+    else status.textContent = job.splitNeedsRefresh ? 'Rescan JTC' : 'Waiting for scans';
     card.append(heading, status);
 
-    if (current || ready) {
+    if (current || part.startTag || part.endTag) {
       const tasks = document.createElement('div');
       tasks.className = 'b-tasks';
       tasks.append(
@@ -1334,6 +1346,24 @@ function renderSplitPairs(job, selected, jobs) {
       controls.appendChild(preview);
     }
     if (selected) {
+      if (!current && part.printJobId == null && !job.splitNeedsRefresh) {
+        const choose = document.createElement('button');
+        choose.type = 'button';
+        choose.className = 'btn btn--ghost';
+        choose.dataset.choosePair = String(part.number);
+        choose.textContent = 'Select Pair ' + part.number;
+        choose.disabled = bindingReleasing || !!layoutSaving || !!splitEdit;
+        choose.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (bindingReleasing || layoutSaving || splitEdit) return;
+          selectedPair = { id: job.id, number: part.number };
+          hideBindingError();
+          hideSuggestions();
+          renderBinding(jobs);
+          input.focus({ preventScroll: true });
+        });
+        controls.appendChild(choose);
+      }
       const reprint = document.createElement('button');
       reprint.type = 'button';
       reprint.className = 'btn btn--ghost';
@@ -1358,7 +1388,9 @@ async function refreshBinding() {
   if (!hasBindingGate()) { renderBinding([]); return; }
   const loc = currentLocation, epoch = locationEpoch, version = ++bindingReadVersion;
   try {
-    const r = await (await fetch('/api/binding?location=' + encodeURIComponent(loc.id))).json();
+    const query = new URLSearchParams({ location: loc.id });
+    if (selectedBindingId != null) query.set('id', selectedBindingId);
+    const r = await (await fetch('/api/binding?' + query)).json();
     if (!sameLocation(loc, epoch) || version !== bindingReadVersion) return;
     renderBinding(r.jobs || []);
   } catch (_) { /* transient; the poll retries */ }
@@ -1385,7 +1417,6 @@ function renderBinding(jobs) {
   if (maxId > lastMaxBindingId) {
     lastMaxBindingId = maxId;
     bindingCleared = false;
-    bindingAutoReleaseBlockedId = null;
     hideBindingError();
   }
 
@@ -1394,22 +1425,25 @@ function renderBinding(jobs) {
   // nothing selected so the operator can start a new JTC.
   let sel = jobs.find((j) => j.id === selectedBindingId);
   if (!sel && !bindingCleared) {
-    sel = jobs.find((j) => j.currentPart === 2) || jobs.find((j) => !j.printed) || jobs.at(-1) || null;
+    sel = jobs.find((j) => !j.printed && j.parts?.some((part) => part.printJobId != null))
+      || jobs.find((j) => !j.printed) || jobs.at(-1) || null;
   }
   selectedBindingId = sel?.id ?? null;
   if (selectedBinding?.id !== sel?.id) bindingReprintStatus.hidden = true;
+  if (selectedPair && (selectedPair.id !== sel?.id || !sel.parts?.some((part) => part.number === selectedPair.number && part.printJobId == null))) {
+    selectedPair = null;
+  }
   selectedBinding = sel || null;
   syncSplitEditor(selectedBinding);
   const activePart = activeSplitPart(sel);
   if (sel?.parts) {
-    const stage = sel.currentPart ?? 0;
+    const stage = activePart?.number ?? 0;
     if (bindingPreview?.id !== sel.id || bindingPreview.stage !== stage) {
-      bindingPreview = { id: sel.id, stage, part: sel.currentPart || 2 };
+      bindingPreview = { id: sel.id, stage, part: activePart?.number ?? (bindingPreview?.id === sel.id ? bindingPreview.part : 2) };
     }
   } else {
     bindingPreview = sel && !rework && (sel.labelCount === 1 || String(currentLocation?.templateId) === '1') ? { id: sel.id } : null;
   }
-  const releaseKey = sel && (activePart ? sel.id + ':' + activePart.number : sel.id);
 
   // ONE preview, driven ONLY by the selected item (never by a separate manual
   // render — that was the double-preview bug). Render from the welding JTC
@@ -1418,7 +1452,8 @@ function renderBinding(jobs) {
   const previewJtc = sel ? (sel.sourceJtc || sel.paintingJtc) : null;
   const previewQuery = bindingPreviewQuery();
   const tags = bindingPreview && (sel.parts ? sel.parts.find((part) => part.number === bindingPreview.part) : sel);
-  const renderKey = tags ? `${previewQuery}|${tags.startTag ?? ''}|${tags.endTag ?? ''}|${tags.qty ?? sel.splitTotal ?? ''}` : previewQuery;
+  const qrError = sel?.qrReadError || '';
+  const renderKey = tags ? `${previewQuery}|${tags.startTag ?? ''}|${tags.endTag ?? ''}|${tags.qty ?? sel.splitTotal ?? ''}|${qrError}` : previewQuery;
   if (previewJtc && (previewJtc !== currentJtc || renderedBindingKey !== renderKey)) {
     if (previewJtc !== currentJtc) setPreviewExpanded(false);
     renderedBindingKey = renderKey;
@@ -1443,17 +1478,19 @@ function renderBinding(jobs) {
   if (sel?.parts) {
     const ready = !!(activePart?.startTag && activePart.endTag);
     printBtn.disabled = !ready || bindingReleasing || !!splitEdit || !!layoutSaving || sel.splitNeedsRefresh;
-    printBtn.textContent = activePart ? (ready ? 'Queue Pair ' + activePart.number : 'Scan QR to print') : 'Both pairs queued';
-    const allBound = sel.parts.every((part) => part.startTag && part.endTag);
-    bindingState.textContent = sel.splitNeedsRefresh ? 'Job quantity needed' : allBound ? 'Bind complete' : splitPartTitle(activePart);
+    printBtn.textContent = activePart ? (ready ? 'Confirm print · Pair ' + activePart.number : 'Awaiting QR scans') : 'Both pairs queued';
+    bindingState.textContent = sel.splitNeedsRefresh ? 'Job quantity needed'
+      : sel.printed ? 'Bind complete' : ready ? 'Ready to confirm' : activePart ? splitPartTitle(activePart) : '';
     bindingNote.textContent = activePart
-      ? (activePart.number === 2 ? 'Pair 1 queued. Scan Green Start and Red End for Pair 2. You can reuse the same QR codes.' : 'Scan Green Start and Red End for Pair 1.')
+      ? (ready ? 'Review the QRs for this pair. Rescan a tag to replace it, or select Confirm print.'
+        : 'Scan Green Start and Red End for Pair ' + activePart.number + '.')
       : 'Reprint becomes available on each pair after its label is sent. Check the print queue for delivery status or to retry.';
+    if (activePart && sel.parts.every((part) => part.printJobId == null)) bindingNote.textContent += ' You can select either pair.';
     if (sel.splitNeedsRefresh) bindingNote.textContent = 'Rescan this JTC to load its job quantity before printing.';
   } else if (sel) {
     const complete = rework ? sel.boundRework : (sel.boundStart && sel.boundEnd);
-    printBtn.disabled = !complete || (sel.labelCount === 1 && (sel.printed || bindingReleasing || !!layoutSaving));
-    printBtn.textContent = complete ? (sel.printed ? (sel.labelCount === 1 ? 'Label queued' : 'Reprint label') : 'Print label') : 'Scan QR to print';
+    printBtn.disabled = !complete || bindingReleasing || !!layoutSaving || (sel.labelCount === 1 && sel.printed);
+    printBtn.textContent = complete ? (sel.printed ? (sel.labelCount === 1 ? 'Label queued' : 'Reprint label') : 'Confirm print') : 'Awaiting QR scans';
     const done = rework
       ? (sel.boundRework ? 1 : 0)
       : (sel.boundStart ? 1 : 0) + (sel.boundEnd ? 1 : 0);
@@ -1463,16 +1500,18 @@ function renderBinding(jobs) {
         ? (done === 1 ? 'Ready' : '0/1 tag scanned')
         : (done === 2 ? 'Ready' : done + '/2 tags scanned'));
     if (sel.labelCount === 1) {
-      if (complete) bindingState.textContent = 'Bind complete';
+      if (complete) bindingState.textContent = sel.printed ? 'Bind complete' : 'Ready to confirm';
       bindingNote.textContent = sel.printed
         ? 'Check the print queue for delivery status or to retry the label.'
         : 'Scan Green Start and Red End to print one label for the full job.';
     } else if (!rework && currentLocation?.splitPartOneQty != null && !sel.printed) {
       bindingNote.textContent = 'Rescan this JTC to choose one or two labels.';
     }
+    if (complete && !sel.printed) bindingNote.textContent = 'Review the QR binding. Rescan a tag to replace it, or select Confirm print.';
   } else {
     bindingState.textContent = '';
   }
+  if (sel?.qrReadError) bindingNote.textContent = sel.qrReadError;
 
   // Rows: click a row to select it (its preview shows and its tags are what the
   // next scan binds). The SELECTED row shows the Green/Red task-list.
@@ -1551,12 +1590,8 @@ function renderBinding(jobs) {
   }
   bindingList.hidden = !bindingList.childElementCount;
 
-  // Auto-release once the SELECTED item's tags are both in (hands-free path); the
-  // Print button is the manual equivalent. The server's `printed` flag stops repeats.
-  const ready = activePart ? activePart.startTag && activePart.endTag : rework ? sel?.boundRework : sel?.boundStart && sel?.boundEnd;
   updatePairReprintButtons();
   updateOperatorGuide();
-  if (ready && !sel.printed && !sel.splitNeedsRefresh && !splitEdit && !layoutSaving && !bindingReleasing && bindingAutoReleaseBlockedId !== releaseKey) void bindingReleasePrint();
 }
 
 function taskPill(colour, text, done, hint) {
@@ -1575,10 +1610,11 @@ function taskPill(colour, text, done, hint) {
 }
 
 async function bindingScan(token) {
+  if (bindingReleasing) { showBindingError('Wait for the confirmed label to enter the print queue.'); return; }
   if (splitEdit) { showBindingError('Apply or cancel the split before scanning QR tags.'); return; }
   if (layoutSaving) { showBindingError('Wait for the label count to save, then scan again.'); return; }
   const loc = currentLocation, epoch = locationEpoch;
-  const partNumber = selectedBinding?.currentPart;
+  const partNumber = activeSplitPart(selectedBinding)?.number;
   if (loc?.splitPartOneQty != null && selectedBindingId == null) { showBindingError('Select the Work Order before scanning its QR tags.'); return; }
   try {
     const res = await fetch('/api/binding/scan', {
@@ -1598,45 +1634,43 @@ async function bindingScan(token) {
 }
 
 async function bindingReleasePrint() {
-  if (bindingReleasing || splitEdit || layoutSaving) return;
+  if (!selectedBinding || printBtn.disabled || bindingReleasing || splitEdit || layoutSaving) return;
   bindingReleasing = true;
+  printBtn.disabled = true;
   syncSplitEditor(selectedBinding);
   const loc = currentLocation, epoch = locationEpoch, bindingId = selectedBindingId;
-  const partNumber = selectedBinding?.currentPart;
-  const isWorkOrder = selectedBinding?.labelCount != null;
-  const releaseKey = partNumber ? bindingId + ':' + partNumber : bindingId;
+  const part = activeSplitPart(selectedBinding);
+  const partNumber = part?.number;
+  const tags = part || selectedBinding;
+  bindingList.querySelectorAll('[data-choose-pair]').forEach((button) => { button.disabled = true; });
+  const expected = bindingModeFor(loc) === 'rework'
+    ? { reworkQrId: tags.reworkQrId }
+    : { startTag: tags.startTag, endTag: tags.endTag };
   updateOperatorGuide();
   try {
     const res = await fetch('/api/binding/print', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ location: loc?.id, id: bindingId, partNumber }),
+      body: JSON.stringify({ location: loc?.id, id: bindingId, partNumber, expected }),
     });
     const body = await res.json().catch(() => ({}));
     if (!sameLocation(loc, epoch)) { refreshQueue(); return; }
     if (!body.ok) {
-      if (isWorkOrder || body.alreadyBound) bindingAutoReleaseBlockedId = releaseKey;
       showBindingError(body.error || 'Could not release the label.');
       return;
     }
-    bindingAutoReleaseBlockedId = null;
     hideBindingError();
     setStatus(body.partNumber ? 'Pair ' + body.partNumber + ' of 2 sent to the print queue.' : 'QR bound — Work Order label sent to the print queue.');
     bindingReadVersion++;
     renderBinding(body.jobs || []);
     refreshQueue();
   } catch (e) {
-    if (sameLocation(loc, epoch)) {
-      if (isWorkOrder) bindingAutoReleaseBlockedId = releaseKey;
-      showBindingError(e.message);
-    }
+    if (sameLocation(loc, epoch)) showBindingError(e.message);
   } finally {
     bindingReleasing = false;
     syncSplitEditor(selectedBinding);
     updateOperatorGuide();
-    if (sameLocation(loc, epoch) && bindingAutoReleaseBlockedId === releaseKey) {
-      await refreshBinding();
-    }
+    if (sameLocation(loc, epoch)) await refreshBinding();
   }
 }
 
@@ -1720,18 +1754,18 @@ function updateOperatorGuide() {
     index = part?.number || 1;
     target = bindingList.querySelector(split ? '.b-pair--current' : '.b-item--active') || bindingPanel;
     if (mode === 'rework') {
-      instruction = job.boundRework ? 'Black Rework QR bound. Queue the label.' : 'Scan Black Rework QR.';
+      instruction = job.boundRework ? 'Black Rework QR bound. Review and confirm print.' : 'Scan Black Rework QR.';
     } else {
       const start = part ? part.startTag : job.boundStart;
       const end = part ? part.endTag : job.boundEnd;
-      const next = start && end ? 'Both tags bound. Queue the label.'
+      const next = start && end ? 'Both tags bound. Review and confirm print.'
         : start ? 'Scan Red End.' : end ? 'Scan Green Start.' : 'Scan Green Start and Red End.';
       instruction = part ? splitPartTitle(part) + ' · ' + next : next;
     }
     const bound = mode === 'rework' ? job.boundRework
       : part ? part.startTag && part.endTag : job.boundStart && job.boundEnd;
     if (bindingReleasing && bound) instruction = 'Sending the label to the print queue…';
-    if (bindingAutoReleaseBlockedId && !printBtn.disabled) target = printBtn;
+    if (bound && !printBtn.disabled) target = printBtn;
   } else if (!mode && currentJtc) {
     index = 1;
     target = printBtn;
@@ -1745,7 +1779,8 @@ function updateOperatorGuide() {
     stageTarget.style.setProperty('--outline-pulse-delay', '-' + (performance.now() % 2200) + 'ms');
   }
   stageTarget.classList.add('operator-current');
-  const key = JSON.stringify([locationEpoch, job?.id, currentJtc, steps, index, instruction, target.id]);
+  const pairProgress = job?.parts?.map((part) => part.printJobId != null);
+  const key = JSON.stringify([locationEpoch, job?.id, currentJtc, steps, index, instruction, target.id, pairProgress]);
   if (stageKey === key) return;
   stageKey = key;
   operatorGuide.hidden = false;
@@ -1762,7 +1797,9 @@ function updateOperatorGuide() {
       item.setAttribute('aria-current', 'step');
       item.style.setProperty('--outline-pulse-delay', '-' + (performance.now() % 2200) + 'ms');
     }
-    if (position < index) item.className = 'operator-step--done';
+    const done = pairProgress && (position === 1 || position === 2)
+      ? pairProgress[position - 1] : position < index;
+    if (done) item.className = 'operator-step--done';
     return item;
   }));
   operatorInstruction.textContent = instruction;

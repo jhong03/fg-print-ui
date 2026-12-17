@@ -11,9 +11,9 @@ const canReprint = (job) => job?.status === 'done' && !!job.tspl && !!job.target
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class PrintQueue {
-  constructor({ file, agent, locations, db, getTemplate, renderTspl, mapRecordToFields,
+  constructor({ file, agent, locations, db, qrLink, getTemplate, renderTspl, mapRecordToFields,
     pollMs = 1000, pollTimeoutMs = 40000, drainTimeoutMs = 12000, gapMs = 400 }) {
-    Object.assign(this, { file, agent, locations, db, getTemplate, renderTspl, mapRecordToFields,
+    Object.assign(this, { file, agent, locations, db, qrLink, getTemplate, renderTspl, mapRecordToFields,
       pollMs, pollTimeoutMs, drainTimeoutMs, gapMs });
     this.jobs = []; this.lanes = {}; this.workers = new Set(); this.seq = 0;
     this.splitReleases = {};
@@ -56,7 +56,7 @@ class PrintQueue {
   }
   assertWritable() { if (this.stopped) throw fail(this.fault || 'Print queue is shutting down', 503); }
   findSplitPrint(releaseKey) { return this.splitReleases[releaseKey]; }
-  add(jtcNo, location, sourceJtc, { splitPart, workOrderQty, qrTags, releaseKey = splitPart?.releaseKey } = {}) {
+  add(jtcNo, location, sourceJtc, { splitPart, workOrderQty, qrTags, qrLinkId, qrBarcodeId, releaseKey = splitPart?.releaseKey } = {}) {
     this.assertWritable();
     if (this.settingsBusy) throw fail('Printer settings are being saved. Try this job again shortly.', 409);
     const existing = releaseKey && this.findSplitPrint(releaseKey);
@@ -66,6 +66,8 @@ class PrintQueue {
     const job = { id: ++this.seq, jtcNo: String(jtcNo).trim(), sourceJtc: sourceJtc || null,
       location: options.id, options, target, queueKey: this.agent.keyFor(target), status: 'queued', error: null, at: Date.now() };
     if (qrTags) job.qrTags = { startTag: qrTags.startTag, endTag: qrTags.endTag };
+    if (qrLinkId != null) job.qrLinkId = qrLinkId;
+    if (qrBarcodeId != null) job.qrBarcodeId = qrBarcodeId;
     const lane = this.lane(job.queueKey, target);
     if (splitPart) job.splitPart = { number: splitPart.number, qty: splitPart.qty };
     if (workOrderQty != null) job.workOrderQty = workOrderQty;
@@ -82,10 +84,10 @@ class PrintQueue {
     if (!canReprint(original)) {
       throw fail('Reprint requires a sent label with its original printer data.', 409);
     }
-    const { jtcNo, sourceJtc, location, options, target, queueKey, splitPart, workOrderQty, qrTags, tspl } = structuredClone(original);
+    const { jtcNo, sourceJtc, location, options, target, queueKey, splitPart, workOrderQty, qrTags, qrLinkId, qrBarcodeId, tspl } = structuredClone(original);
     this.lane(queueKey, target);
     this.jobs.push({ id: ++this.seq, jtcNo, sourceJtc, location, options, target, queueKey,
-      splitPart, workOrderQty, qrTags, tspl, reprintOf: id, status: 'queued', error: null, at: Date.now() });
+      splitPart, workOrderQty, qrTags, qrLinkId, qrBarcodeId, tspl, reprintOf: id, status: 'queued', error: null, at: Date.now() });
     this.persist();
     this.kick();
   }
@@ -189,7 +191,20 @@ class PrintQueue {
         this.persist(); return 'move'; // restart under the canonical printer lock
       } catch (e) { return this.hold(job, e.message); }
     }
-    if (job.status === 'queued' && !job.reprintOf) {
+    if (job.status === 'queued' && job.qrTags && isWorkOrder(job) && this.qrLink?.configured()) {
+      try {
+        const barcodeId = Number(job.qrBarcodeId ?? (await this.db.getOne(job.jtcNo))?.barcodeId);
+        if (!Number.isSafeInteger(barcodeId) || barcodeId < 1) throw fail('This JTC has no valid database job ID for QR binding.', 409);
+        const saved = await this.qrLink.readWorkOrder(barcodeId, job.splitPart?.number, job.qrLinkId);
+        if (saved && (saved.startTag !== job.qrTags.startTag || saved.endTag !== job.qrTags.endTag)) {
+          job.qrTags = { startTag: saved.startTag, endTag: saved.endTag };
+          job.tspl = null;
+        }
+      } catch (e) {
+        return this.hold(job, e.status ? e.message : 'Could not check the saved QR numbers. Check the database and Resume.');
+      }
+    }
+    if (job.status === 'queued' && (!job.reprintOf || !job.tspl)) {
       let record;
       try {
         record = await this.db.getOne(job.jtcNo);

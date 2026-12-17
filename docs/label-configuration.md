@@ -39,10 +39,12 @@ and is preserved unless changed, including during a database outage. Mock mode
 uses sample locations; the legacy PostgreSQL adapter has no StockLocation mapping.
 
 Models accept commas or new lines and are normalized to uppercase. A blank list
-allows all models for manual lookup. Automatic completion routing still follows
-the labels selected in **Auto Print** (using the original environment defaults
-until the first save there); adding a label does not automatically make this terminal watch it. QR workcell is
-stored for reference; it does not change the existing QR tag validation rules.
+shows suggestions from all models. Exact JTC entry and job-barcode scans accept
+any existing JTC independently of the suggestion filters. Auto Print follows the
+labels selected in its settings. On QR-binding labels, operators can replace a
+scanned tag until they select **Confirm print**. Split labels suggest Pair 1
+first. Operators can select either unfinished pair, switch between them, and
+confirm each pair separately. Scanned tags stay with their own pair.
 
 Printer selection normally belongs in **Label assignments**. Its saved local
 assignment overrides the optional raw per-label printer ID. Current templates

@@ -6,6 +6,7 @@ const { fileFor } = require('./localStore');
 module.exports = new PrintQueue({
   file: fileFor('print-jobs.json'),
   db: require('./db'),
+  qrLink: require('./qrLink'),
   getTemplate: require('./mes').getTemplate,
   renderTspl: require('./label/render').renderTspl,
   mapRecordToFields: require('./label/mapRecord').mapRecordToFields,

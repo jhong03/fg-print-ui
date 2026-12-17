@@ -43,12 +43,44 @@ test('portable EXE starts bundled services, preserves identity and settings, and
   assert.equal(fs.existsSync(path.join(data, 'agent', '.agent-lock')), false);
   const token = fs.readFileSync(path.join(data, 'agent', 'management-token'), 'utf8');
   const settings = fs.readFileSync(path.join(data, 'ui', 'printer-settings.json'), 'utf8');
+  const lockFiles = [path.join(data, 'desktop-lock.json'), path.join(data, 'agent', '.agent-lock')];
+  if (process.platform === 'win32') {
+    // Simulate old lock files whose PID is now held by this newer process.
+    const oldTime = new Date(Date.now() - 5 * 60 * 1000);
+    for (const file of lockFiles) {
+      fs.writeFileSync(file, JSON.stringify({ pid: process.pid, nonce: 'old-installation' }));
+      fs.utimesSync(file, oldTime, oldTime);
+    }
+  }
   const second = run(path.join(bundle, 'Label Printer.exe'), ['--smoke'], env);
   assert.equal(await second.done, 0, second.output());
   assert.equal(JSON.parse(fs.readFileSync(reportFile)).terminalId, firstReport.terminalId);
   assert.equal(fs.readFileSync(path.join(data, 'agent', 'management-token'), 'utf8'), token);
   // New random smoke ports may update agentUrl, but individual choices survive.
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, 'ui', 'printer-settings.json'))).hiddenLocations, JSON.parse(settings).hiddenLocations);
+
+  if (process.platform === 'win32') {
+    const modulePath = path.join(bundle, 'app', 'agent', 'lib', 'runtime-lock.js');
+    const holdLocks = `
+      const { acquireRuntimeLock } = require(process.argv[1]);
+      Promise.all([
+        acquireRuntimeLock(process.argv[2], { filename: 'desktop-lock.json' }),
+        acquireRuntimeLock(process.argv[3]),
+      ]).then(() => { console.log('locked'); setInterval(() => {}, 1000); })
+        .catch((error) => { console.error(error); process.exit(1); });`;
+    const holder = run(node, ['-e', holdLocks, modulePath, data, path.join(data, 'agent')], env);
+    try {
+      for (let i = 0; i < 100 && !holder.output().includes('locked'); i++) {
+        assert.equal(holder.child.exitCode, null, holder.output());
+        await sleep(50);
+      }
+      assert.match(holder.output(), /^locked/m);
+    } finally {
+      if (holder.child.exitCode === null) holder.child.kill('SIGKILL');
+      await holder.done;
+    }
+    assert.equal(lockFiles.every((file) => fs.existsSync(file)), true);
+  }
 
   const uiPort = await port();
   fs.writeFileSync(path.join(data, 'ui', '.env'), `DB_CLIENT=mock\nPORT=${uiPort}\nAUTO_PRINT_ENABLED=false\nPG_DATABASE=\nPG_USER=\nQRPG_DATABASE=\nQRPG_USER=\n`);

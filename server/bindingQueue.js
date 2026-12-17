@@ -36,6 +36,7 @@ const FILE = fileFor('binding-jobs.json');
 
 let jobs = [];
 let seq = 0;
+const releasesInProgress = new Map();
 
 // ---- persistence ----------------------------------------------------------
 function persist() {
@@ -118,13 +119,56 @@ function list(location) {
       ...(j.parts?.length === 2 ? {
         currentPart: j.parts.find((part) => part.printJobId == null)?.number ?? null,
         splitEditable: editable,
-        parts: j.parts.map(({ number, qty, startTag, endTag, printJobId }) => ({
-          number, qty, startTag, endTag, printJobId, archivedReprint: printQueue.archivedReprintInfo(printJobId),
+        parts: j.parts.map(({ number, qty, startTag, endTag, printJobId, qrLinkId }) => ({
+          number, qty, startTag, endTag, printJobId, qrLinkId, archivedReprint: printQueue.archivedReprintInfo(printJobId),
         })),
       } : {}),
       active: j.id === activeId,
     };
   });
+}
+
+async function barcodeIdFor(jtc, knownId) {
+  const id = Number(knownId ?? (await db.getOne(jtc))?.barcodeId);
+  if (!Number.isSafeInteger(id) || id < 1) throw fail('This JTC has no valid database job ID for QR binding.', 409);
+  return id;
+}
+
+async function readSavedPart(jtc, part, pairNumber, barcodeId) {
+  if (!qrLink.configured() || (part?.printJobId == null && part?.qrLinkId == null)) return null;
+  return qrLink.readWorkOrder(await barcodeIdFor(jtc, barcodeId), pairNumber, part.qrLinkId);
+}
+
+async function listWithQrTags(location, selectedId) {
+  const rows = list(location);
+  const selected = rows.find((row) => row.id === Number(selectedId))
+    || rows.find((row) => !row.printed && row.parts?.some((part) => part.printJobId != null))
+    || rows.find((row) => !row.printed)
+    || rows.at(-1);
+  const item = selected && itemFor(location, selected.id);
+  if (!qrLink.configured() || !item?.parts?.some((part) => part.printJobId != null)) return rows;
+  try {
+    const barcodeId = await barcodeIdFor(item.paintingJtc, item.qrBarcodeId);
+    const saved = await Promise.all(item.parts.map((part) =>
+      readSavedPart(item.paintingJtc, part, item.parts.length === 2 ? part.number : null, barcodeId)));
+    if (selected.parts) {
+      selected.parts = selected.parts.map((part, index) => saved[index]
+        ? { ...part, startTag: saved[index].startTag, endTag: saved[index].endTag }
+        : part);
+    } else if (saved[0]) {
+      selected.startTag = saved[0].startTag;
+      selected.endTag = saved[0].endTag;
+    }
+  } catch (err) {
+    selected.qrReadError = err.status ? err.message : 'Could not load the saved QR numbers from the database.';
+  }
+  return rows;
+}
+
+async function previewQrTags(location, id, partNumber, barcodeId) {
+  const item = itemFor(location, id, 'normal');
+  const part = item?.parts?.find((entry) => entry.number === requestedPartNumber(item, partNumber));
+  return readSavedPart(item?.paintingJtc, part, partNumber, barcodeId);
 }
 
 // ---- operations -----------------------------------------------------------
@@ -186,7 +230,8 @@ function add(paintingJtc, location, sourceJtc, bindingMode, loc, jobQuantity, { 
 }
 
 function splitStarted(job) {
-  return job.parts?.some((part) => part.printJobId != null || printQueue.findSplitPrint(part.releaseKey) != null);
+  return job.parts?.some((part) => part.printJobId != null || part.qrLinkId != null || releasesInProgress.has(part.releaseKey)
+    || printQueue.findSplitPrint(part.releaseKey) != null);
 }
 
 function splitNeedsRefresh(job) {
@@ -242,7 +287,7 @@ function updateSplit(location, id, partOneQty, previousQty) {
   if (!Number.isInteger(id)) throw fail('Select a split Work Order first.');
   const item = itemFor(location, id, 'normal');
   if (item?.parts?.length !== 2) throw fail('This split Work Order is no longer available.', 404);
-  if (splitStarted(item)) throw fail('The split is locked because Pair 1 has already been queued.', 409);
+  if (splitStarted(item)) throw fail('The split is locked once either label is confirmed.', 409);
   if (splitNeedsRefresh(item)) throw fail(refreshSplitMessage, 409);
   const max = item.splitTotal - 1;
   if (!Number.isSafeInteger(partOneQty) || partOneQty < 1 || partOneQty > max) {
@@ -257,13 +302,19 @@ function requestedPartNumber(item, partNumber) {
   return item.parts.length === 1 ? (partNumber == null ? 1 : null) : partNumber;
 }
 
+function workOrderReleaseInProgress(item) {
+  return item.parts.some((part) => releasesInProgress.has(part.releaseKey));
+}
+
 // Validate a scanned token against the ACTIVE item's workcell tags and record the
 // Start/End bind. Returns { ok, role?, error?, item? }. Never throws on a bad scan
 // — a mismatch is a normal, retryable outcome (no lockout).
-function scan(location, token, id, bindingMode = 'normal', partNumber) {
+async function scan(location, token, id, bindingMode = 'normal', partNumber) {
   const mode = bindingMode === 'rework' ? 'rework' : 'normal';
   const item = itemFor(location, id, mode);
   if (!item) return { ok: false, error: 'No job is waiting for QR binding on this station.' };
+  if (item.printed) return { ok: false, error: 'This label has already been queued. Select a new job or use Reprint.' };
+  if (releasesInProgress.has(item.id)) return { ok: false, error: 'This label is being queued. Check the print queue.' };
   const snap = () => list(location).find((x) => x.id === item.id);
   if (mode === 'rework') {
     const t = String(token || '').trim();
@@ -281,12 +332,31 @@ function scan(location, token, id, bindingMode = 'normal', partNumber) {
   }
   if (item.parts) {
     if (splitNeedsRefresh(item)) return { ok: false, error: refreshSplitMessage, item: snap() };
-    const part = item.parts.find((p) => p.printJobId == null);
-    if (!part) return { ok: false, error: 'The Work Order labels have already been queued.' };
-    if (part.number !== requestedPartNumber(item, partNumber)) return { ok: false, error: 'The active QR pair changed. Check the screen and scan again.' };
-    if (part.startTag && part.endTag) return { ok: false, error: 'This pair is complete. Queue its label before scanning more tags.' };
-    const next = { ...part, [d.dir === 'start' ? 'startTag' : 'endTag']: d.tag };
-    replaceJob(item, { parts: item.parts.map((p) => p === part ? next : p) });
+    const number = requestedPartNumber(item, partNumber);
+    const part = item.parts.find((p) => p.number === number);
+    if (!part) return { ok: false, error: 'Select a QR pair before scanning.' };
+    if (part.printJobId != null) return { ok: false, error: 'This pair has already been queued. Select the other pair to scan.' };
+    if (workOrderReleaseInProgress(item)) return { ok: false, error: 'Wait for the confirmed label to enter the print queue.' };
+    const field = d.dir === 'start' ? 'startTag' : 'endTag';
+    const other = item.parts.find((p) => p !== part);
+    let savedOther;
+    if (other?.printJobId != null || other?.qrLinkId != null) {
+      try { savedOther = await readSavedPart(item.paintingJtc, other, other.number, item.qrBarcodeId); }
+      catch (err) { return { ok: false, error: err.status ? err.message : 'Could not check the other QR pair. Try again.' }; }
+    }
+    const current = itemFor(location, item.id, mode);
+    const currentPart = current?.parts?.find((entry) => entry.releaseKey === part.releaseKey);
+    if (!currentPart || currentPart.number !== requestedPartNumber(current, partNumber) || currentPart.printJobId != null) {
+      return { ok: false, error: 'The selected QR pair changed. Check the screen and scan again.' };
+    }
+    if (workOrderReleaseInProgress(current)) return { ok: false, error: 'Wait for the confirmed label to enter the print queue.' };
+    if (currentPart.qrLinkId != null || printQueue.findSplitPrint(currentPart.releaseKey) != null) {
+      return { ok: false, error: 'This pair has already been confirmed. Select Confirm print again to finish queuing it.' };
+    }
+    const duplicate = other && qrLink.duplicateQr([savedOther || other], part.number, { [field]: d.tag });
+    if (duplicate) return { ok: false, error: duplicate.error, item: snap() };
+    const next = { ...currentPart, [field]: d.tag };
+    replaceJob(current, { parts: current.parts.map((p) => p === currentPart ? next : p) });
     return { ok: true, role: d.dir, tag: d.tag, item: snap() };
   }
   // Only the direction (2nd digit) gates. Rescanning the same colour replaces its tag.
@@ -296,77 +366,49 @@ function scan(location, token, id, bindingMode = 'normal', partNumber) {
   return { ok: true, role: d.dir, tag: d.tag, item: snap() };
 }
 
-// Release the ACTIVE item to the real print queue — the gated print. Only succeeds
-// when both Green and Red are bound (the compliance gate; there is no bypass). The
-// item STAYS (printed=true) so the preview persists until the operator clears it,
-// and a manual re-click reprints. Returns { ok, error?, queued? }.
-async function releasePrint(location, id, bindingMode = 'normal', partNumber) {
+const changedQrMessage = 'The QR binding changed. Review the updated QRs before confirming print.';
+function normalTagsChanged(binding, expected) {
+  return expected && (binding.startTag !== expected.startTag || binding.endTag !== expected.endTag);
+}
+
+async function runRelease(key, release) {
+  if (releasesInProgress.has(key)) return releasesInProgress.get(key);
+  const pending = Promise.resolve().then(release);
+  releasesInProgress.set(key, pending);
+  try { return await pending; }
+  finally { releasesInProgress.delete(key); }
+}
+
+// Place the confirmed binding in the print queue and preserve it for preview.
+async function releasePrint(location, id, bindingMode = 'normal', partNumber, expected) {
   const mode = bindingMode === 'rework' ? 'rework' : 'normal';
   const item = itemFor(location, id, mode);
   if (!item) return { ok: false, error: 'No job is waiting for QR binding on this station.' };
   if (item.parts) {
     if (splitNeedsRefresh(item)) return { ok: false, error: refreshSplitMessage };
     const part = item.parts.find((p) => p.number === requestedPartNumber(item, partNumber));
-    if (!part) return { ok: false, error: 'Select the active QR pair before releasing its label.' };
+    if (!part) return { ok: false, error: 'Select a QR pair before confirming its label.' };
     if (part.printJobId != null) return { ok: true, queued: true, id: part.printJobId, partNumber };
-    if (part !== item.parts.find((p) => p.printJobId == null) || !part.startTag || !part.endTag) {
-      return { ok: false, error: 'Scan both QR tags for the active pair before printing.' };
+    if (!part.startTag || !part.endTag) {
+      return { ok: false, error: 'Scan both QR tags for the selected pair before printing.' };
     }
-    const { number, qty, releaseKey } = part;
-    const result = printQueue.add(item.paintingJtc, item.location, item.sourceJtc, {
-      splitPart: partNumber == null ? undefined : { number, qty },
-      workOrderQty: partNumber == null ? qty : undefined,
-      releaseKey,
-      qrTags: { startTag: part.startTag, endTag: part.endTag },
-    });
-    const parts = item.parts.map((p) => p === part ? { ...p, printJobId: result.id } : p);
-    replaceJob(item, { parts, printed: parts.every((p) => p.printJobId != null) });
-    logBinding(item.paintingJtc, part.startTag, part.endTag, partNumber)
-      .catch((e) => console.error('[binding] qrLink error:', e.message));
-    return { ok: true, queued: true, ...result, partNumber };
+    if (normalTagsChanged(part, expected)) return { ok: false, error: changedQrMessage };
+    if (!releasesInProgress.has(part.releaseKey) && workOrderReleaseInProgress(item)) {
+      return { ok: false, error: 'Wait for the other label to enter the print queue, then confirm this pair.' };
+    }
+    return runRelease(part.releaseKey, () => releaseWorkOrder(item, part, partNumber));
   }
   if (mode === 'rework') {
     if (!item.boundRework) {
       return { ok: false, error: 'Scan the Black Rework QR before printing.' };
     }
-    if (!item.printed) {
-      let rec;
-      try {
-        rec = await db.getOne(item.paintingJtc);
-      } catch (err) {
-        return {
-          ok: false,
-          error: `Could not resolve Painting JTC ${item.paintingJtc} from SQL Server: ${err.message}`,
-        };
-      }
-      const jtcId = rec && rec.barcodeId != null ? Number(rec.barcodeId) : null;
-      if (!Number.isInteger(jtcId)) {
-        return {
-          ok: false,
-          error: `Painting JTC ${item.paintingJtc} has no valid SQL Server Job.Id.`,
-        };
-      }
-      const linked = await reworkQrLink.record({
-        qrId: item.reworkQrId,
-        jtcId,
-        remarks: null,
-      });
-      if (!linked.ok) {
-        return {
-          ok: false,
-          error: linked.error,
-          alreadyBound: linked.reason === 'already-bound',
-        };
-      }
-    }
-    const r = printQueue.add(item.paintingJtc, item.location, item.sourceJtc);
-    item.printed = true;
-    persist();
-    return { ok: true, queued: true, id: r.id, position: r.position, paused: r.paused };
+    if (expected && item.reworkQrId !== expected.reworkQrId) return { ok: false, error: changedQrMessage };
+    return runRelease(item.id, () => releaseRework(item));
   }
   if (!item.boundStart || !item.boundEnd) {
     return { ok: false, error: 'Scan the Green (Start) and Red (End) QR tags before printing.' };
   }
+  if (normalTagsChanged(item, expected)) return { ok: false, error: changedQrMessage };
   const firstRelease = !item.printed;
   const r = printQueue.add(item.paintingJtc, item.location, item.sourceJtc, {
     qrTags: { startTag: item.startTag, endTag: item.endTag },
@@ -380,6 +422,77 @@ async function releasePrint(location, id, bindingMode = 'normal', partNumber) {
       .catch((e) => console.error('[binding] qrLink error:', e.message));
   }
   return { ok: true, queued: true, id: r.id, position: r.position, paused: r.paused };
+}
+
+async function releaseRework(item) {
+  if (!item.printed) {
+    let rec;
+    try {
+      rec = await db.getOne(item.paintingJtc);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Could not resolve Painting JTC ${item.paintingJtc} from SQL Server: ${err.message}`,
+      };
+    }
+    const jtcId = rec && rec.barcodeId != null ? Number(rec.barcodeId) : null;
+    if (!Number.isInteger(jtcId)) {
+      return { ok: false, error: `Painting JTC ${item.paintingJtc} has no valid SQL Server Job.Id.` };
+    }
+    const linked = await reworkQrLink.record({ qrId: item.reworkQrId, jtcId, remarks: null });
+    if (!linked.ok) return { ok: false, error: linked.error, alreadyBound: linked.reason === 'already-bound' };
+  }
+  const result = printQueue.add(item.paintingJtc, item.location, item.sourceJtc);
+  item.printed = true;
+  persist();
+  return { ok: true, queued: true, ...result };
+}
+
+async function releaseWorkOrder(item, part, partNumber) {
+  const { number, qty, releaseKey, startTag, endTag } = part;
+  const queuedId = printQueue.findSplitPrint(releaseKey);
+  if (queuedId != null) {
+    markWorkOrderQueued(item, part, queuedId);
+    return { ok: true, queued: true, id: queuedId, partNumber };
+  }
+  const qrTags = { startTag, endTag };
+  const barcodeId = qrLink.configured() ? await barcodeIdFor(item.paintingJtc, item.qrBarcodeId) : null;
+  const other = item.parts.find((entry) => entry !== part);
+  if (other) {
+    const savedOther = await readSavedPart(item.paintingJtc, other, other.number, barcodeId);
+    const duplicate = qrLink.duplicateQr([savedOther || other], number, qrTags);
+    if (duplicate) return rejectWorkOrderQr(item, part, duplicate);
+  }
+  let qrLinkId = part.qrLinkId;
+  if (barcodeId && !qrLinkId) {
+    const saved = await qrLink.saveWorkOrder(barcodeId, partNumber, qrTags);
+    if (saved.duplicate) return rejectWorkOrderQr(item, part, saved.duplicate);
+    qrLinkId = saved.id;
+    const linkedPart = { ...part, qrLinkId };
+    replaceJob(item, { qrBarcodeId: barcodeId, parts: item.parts.map((p) => p === part ? linkedPart : p) });
+    item = itemFor(item.location, item.id, 'normal');
+    part = linkedPart;
+  }
+  const result = printQueue.add(item.paintingJtc, item.location, item.sourceJtc, {
+    splitPart: partNumber == null ? undefined : { number, qty },
+    workOrderQty: partNumber == null ? qty : undefined,
+    releaseKey,
+    qrTags,
+    qrLinkId,
+    qrBarcodeId: barcodeId,
+  });
+  markWorkOrderQueued(item, part, result.id);
+  return { ok: true, queued: true, ...result, partNumber };
+}
+
+function markWorkOrderQueued(item, part, id) {
+  const parts = item.parts.map((entry) => entry === part ? { ...entry, printJobId: id } : entry);
+  replaceJob(item, { parts, printed: parts.every((entry) => entry.printJobId != null) });
+}
+
+function rejectWorkOrderQr(item, part, { field, error }) {
+  replaceJob(item, { parts: item.parts.map((entry) => entry === part ? { ...entry, [field]: null } : entry) });
+  return { ok: false, error };
 }
 
 // Resolve the printed painting JTC's Job.Id and write the QR bind row, using the
@@ -411,6 +524,9 @@ function clear(location) {
 }
 
 function removeItems(matches) {
+  if (jobs.some((j) => matches(j) && releasesInProgress.has(j.id))) {
+    throw fail('Wait for the confirmed label to enter the print queue.', 409);
+  }
   if (jobs.some((j) => matches(j) && !j.printed && splitStarted(j))) {
     throw fail('Finish both QR pairs before clearing this job.', 409);
   }
@@ -423,4 +539,4 @@ function removeItems(matches) {
 
 load();
 
-module.exports = { add, list, updateLabelCount, updateSplit, scan, releasePrint, remove, clear };
+module.exports = { add, list, listWithQrTags, previewQrTags, updateLabelCount, updateSplit, scan, releasePrint, remove, clear };

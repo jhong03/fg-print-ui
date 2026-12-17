@@ -110,12 +110,9 @@ function resolveEntry(entry, d) {
   // while retaining separate IDs and queues internally.
   const modeGroup = String(entry.modeGroup || entry.id || '').trim();
   const mode = String(entry.mode || '').trim().toLowerCase() || null;
-  // FG Sticker tabs: only completed jobs (Job.ActualEndDate set) may be searched or
-  // printed — you only sticker a finished good. Enforced in the search filter AND at
-  // /api/print (a scanned barcode can't bypass it). See queries.js + index.js.
+  // FG Sticker suggestions can be limited to jobs with an ActualEndDate.
   const doneOnly = entry.doneOnly === true;
-  // Pin a tab to one stock location: only jobs whose Job.ToLocationId equals this
-  // surface / print (e.g. 18 = P3-OUTGOING for the P3 FG label). null = no filter.
+  // Optional Job.ToLocationId filter for suggestions and Auto Print routing.
   const toLocation = Number.isInteger(entry.toLocation) ? entry.toLocation : null;
   // Faux-bold on print (MES has no bold): `boldTitle:true` emboldens the label's
   // title (largest static text); `boldText` is a list of exact static texts or field

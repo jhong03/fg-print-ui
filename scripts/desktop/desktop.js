@@ -8,10 +8,12 @@ const { randomUUID } = require('node:crypto');
 const readline = require('node:readline');
 
 const root = path.resolve(__dirname, '..');
+const { acquireRuntimeLock } = require(path.join(root, 'app', 'agent', 'lib', 'runtime-lock'));
 const smoke = process.argv.includes('--smoke');
 const data = path.resolve(process.env.FG_PRINT_DATA_DIR || path.join(process.env.LOCALAPPDATA || os.homedir(), 'FGPrint'));
 const children = new Set();
-let lock, lockNonce, stopping = false, log;
+let releaseRuntimeLock, log;
+let stopping = false;
 function event(type, values = {}) { process.stdout.write(JSON.stringify({ type, ...values }) + '\n'); }
 function copyOnce(source, dest) {
   try { fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL); }
@@ -21,30 +23,6 @@ function writeJson(file, value) {
   const temp = file + '.' + randomUUID() + '.tmp';
   fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(temp, file);
-}
-function ownData() {
-  fs.mkdirSync(data, { recursive: true });
-  lock = path.join(data, 'desktop-lock.json');
-  lockNonce = randomUUID();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try { fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: lockNonce }), { flag: 'wx' }); return; }
-    catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      const old = JSON.parse(fs.readFileSync(lock, 'utf8'));
-      if (!Number.isInteger(old.pid) || old.pid <= 0) throw new Error('Invalid app lock. Check ' + lock);
-      try { process.kill(old.pid, 0); }
-      catch (probe) {
-        if (probe.code !== 'ESRCH') throw probe;
-        if (JSON.parse(fs.readFileSync(lock, 'utf8')).nonce !== old.nonce) throw new Error('Another app is starting. Try again.');
-        fs.unlinkSync(lock); continue;
-      }
-      throw new Error('Label Printer is already running. Open its existing app window.');
-    }
-  }
-  throw new Error('Cannot acquire the app lock.');
-}
-function unlock() {
-  try { if (JSON.parse(fs.readFileSync(lock, 'utf8')).nonce === lockNonce) fs.unlinkSync(lock); } catch {}
 }
 async function freePort() {
   const s = net.createServer();
@@ -91,7 +69,6 @@ async function stop(code = 0) {
       if (child.connected) child.send('stop', () => {}); else child.kill();
     });
   }
-  unlock();
   event('stopped');
   if (log) await new Promise((r) => log.end(r));
   process.exit(code);
@@ -106,7 +83,11 @@ async function main() {
     fs.mkdirSync(data, { recursive: true });
     fs.writeFileSync(marker, 'Label Printer isolated smoke data\n');
   }
-  ownData();
+  fs.mkdirSync(data, { recursive: true });
+  releaseRuntimeLock = await acquireRuntimeLock(data, {
+    filename: 'desktop-lock.json',
+    inUse: 'Label Printer is already running. Open its existing app window.',
+  });
   for (const dir of ['agent', 'ui', 'logs']) fs.mkdirSync(path.join(data, dir), { recursive: true });
   const logPath = path.join(data, 'logs', 'services.log');
   if (fs.existsSync(logPath) && fs.statSync(logPath).size > 5 * 1024 * 1024) fs.renameSync(logPath, logPath + '.' + Date.now());
@@ -168,7 +149,7 @@ async function main() {
 process.on('SIGINT', () => stop()); process.on('SIGTERM', () => stop());
 process.on('uncaughtException', (e) => { event('error', { message: e.message }); stop(1); });
 process.on('unhandledRejection', (e) => { event('error', { message: e?.message || String(e) }); stop(1); });
-process.on('exit', unlock);
+process.on('exit', () => releaseRuntimeLock?.());
 if (!smoke) {
   const input = readline.createInterface({ input: process.stdin });
   input.on('line', (line) => { if (line.trim() === 'stop') stop(); });

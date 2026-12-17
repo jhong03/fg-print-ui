@@ -145,7 +145,8 @@ async function previewRecord(req, loc, no) {
       applyWorkOrderFields(target);
     }
     if (job.labelCount === 1) target.qty = job.splitTotal;
-    const { startTag, endTag } = splitPart || job;
+    const savedQr = await bindingQueue.previewQrTags(loc.id, job.id, splitPart?.number, record.barcodeId);
+    const { startTag, endTag } = savedQr || splitPart || job;
     return { target, sourceJtc: job.sourceJtc, splitPart, qrTags: { startTag, endTag } };
   }
   const record = await db.getOne(no);
@@ -192,54 +193,27 @@ app.get('/api/label/model', async (req, res) => {
 // Queue a JTC label for printing. POST /api/print { jtcNo, location }
 // Used by both a scan (auto-queued by the front-end) and the Print Label button.
 // On a weldingToPainting tab use the linked Painting job when available, or the
-// scanned job itself. Manual intake on those tabs ignores the routing filters.
+// scanned job itself. Manual intake uses the exact JTC lookup independently of
+// the dropdown and Auto Print filters.
 app.post('/api/print', asyncHandler(async (req, res) => {
   const no = (req.body?.jtcNo || '').trim();
   if (!no) return res.status(400).json({ error: 'Missing jtcNo' });
   const loc = resolveLocation(req);
-  let jtcToQueue = no;
-  let sourceJtc = null;
-  let record;
-  let jobQuantity;
+  let target;
+  let sourceJtc;
   try {
-    record = await db.getOne(no);
-    if (record && !loc.weldingToPainting) {
-      const model = String(record.model || '').trim().toUpperCase();
-      if (loc.models?.length && !loc.models.includes(model)) {
-        return res.status(409).json({
-          error: `JTC ${record.jtcNo} is model ${record.model || '—'} — not handled by this tab (${loc.name}). This station handles: ${loc.models.join(', ')}.`,
-          wrongModel: true,
-        });
-      }
-      if (loc.doneOnly && !record.actualEnd) {
-        return res.status(409).json({
-          error: `JTC ${record.jtcNo} is not finished yet — this tab only prints completed jobs.`,
-          notDone: true,
-        });
-      }
-      if (loc.toLocation != null && record.toLocationId !== loc.toLocation) {
-        return res.status(409).json({
-          error: `JTC ${record.jtcNo} is not at this tab's location (${loc.toLocation}) — cannot print here.`,
-          wrongLocation: true,
-        });
-      }
-    }
-    if (record) {
-      const t = await resolvePainting(record, loc, db);
-      jtcToQueue = t.record.jtcNo;
-      sourceJtc = t.sourceJtc;
-      jobQuantity = workOrderQuantity(t.record);
-    }
+    const record = await db.getOne(no);
+    if (!record) return res.status(404).json({ error: 'JTC not found.' });
+    ({ record: target, sourceJtc } = await resolvePainting(record, loc, db));
   } catch (err) {
-    if (loc.weldingToPainting) throw fail('Could not look up the JTC or its linked Painting job. Try again.', 503);
-    console.error('[print] resolve failed, queuing as-is:', err.message);
+    console.error('[print] JTC lookup failed:', err.message);
+    throw fail('Could not look up the JTC or its linked Painting job. Try again.', 503);
   }
   locations.assertUnchanged(loc);
-  if (loc.weldingToPainting && !record) throw fail('JTC not found.', 404);
-  // QR-gated tab: don't print — STAGE the job for binding. It reaches the print
-  // queue only after the operator scans this workcell's Green + Red QR tags.
+  const jtcToQueue = target.jtcNo;
+  // QR-gated labels are staged until the operator binds the tags and confirms.
   if (loc.requireQrBinding || loc.reworkQrBinding) {
-    const b = bindingQueue.add(jtcToQueue, loc.id, sourceJtc, loc.bindingMode, loc, jobQuantity, { reopenCompleted: true });
+    const b = bindingQueue.add(jtcToQueue, loc.id, sourceJtc, loc.bindingMode, loc, workOrderQuantity(target), { reopenCompleted: true });
     return res.json({ success: true, binding: true, bindingMode: loc.bindingMode, id: b.id,
       printJtc: b.paintingJtc, sourceJtc: b.sourceJtc, alreadyQueued: b.printed });
   }
@@ -276,9 +250,9 @@ app.post('/api/queue/clear-spooler', localSettingsOnly, async (req, res, next) =
 // auto-watcher or a manual scan) and only released to the print queue once the
 // operator scans this workcell's Green (Start) + Red (End) tags. GET is per
 // location so a station only sees its own staged work.
-app.get('/api/binding', (req, res) => {
-  res.json({ jobs: bindingQueue.list(resolveLocation(req).id) });
-});
+app.get('/api/binding', asyncHandler(async (req, res) => {
+  res.json({ jobs: await bindingQueue.listWithQrTags(resolveLocation(req).id, req.query.id) });
+}));
 app.put('/api/binding/split', (req, res) => {
   const loc = resolveLocation(req);
   bindingQueue.updateSplit(loc.id, req.body?.id, req.body?.partOneQty, req.body?.previousQty);
@@ -293,17 +267,16 @@ app.put('/api/binding/label-count', (req, res) => {
 // A mismatch returns 200 with { ok:false, error } — it's a normal, retryable
 // outcome (no lockout), so the UI just shows the message and lets the operator
 // rescan the correct tag.
-app.post('/api/binding/scan', (req, res) => {
+app.post('/api/binding/scan', asyncHandler(async (req, res) => {
   const loc = resolveLocation(req);
   const token = (req.body?.token || '').trim();
   if (!token) return res.status(400).json({ ok: false, error: 'Missing token' });
-  res.json(bindingQueue.scan(loc.id, token, req.body?.id, loc.bindingMode, req.body?.partNumber));
-});
-// Release the selected item to the print queue — the gated print. Fails unless both
-// tags are bound (no bypass). Returns the binding list so the UI stays in sync.
+  res.json(await bindingQueue.scan(loc.id, token, req.body?.id, loc.bindingMode, req.body?.partNumber));
+}));
+// Confirm the selected QR binding and return the updated binding list.
 app.post('/api/binding/print', asyncHandler(async (req, res) => {
   const loc = resolveLocation(req);
-  const r = await bindingQueue.releasePrint(loc.id, req.body?.id, loc.bindingMode, req.body?.partNumber);
+  const r = await bindingQueue.releasePrint(loc.id, req.body?.id, loc.bindingMode, req.body?.partNumber, req.body?.expected);
   res.json({ ...r, jobs: bindingQueue.list(loc.id) });
 }));
 

@@ -19,7 +19,8 @@ test('QR instructions follow the active mode and ignore delayed replies from oth
     rework: [{ id: 102, paintingJtc: 'REWORK-JOB', location: 'rework', bindingMode: 'rework' }] };
   let holdPrint = false, printReply, holdBinding = false, holdLookup = false, lookupReply;
   const bindingReplies = [], prints = [];
-  let releases = 0, browser;
+  const releases = [];
+  let browser;
   app.get('/api/locations', (_req, res) => res.json(locations));
   app.get('/api/config', (_req, res) => res.json({ companyName: 'Preview' }));
   app.get('/api/queue', (_req, res) => res.json({ jobs: [], queues: [], paused: false }));
@@ -41,7 +42,11 @@ test('QR instructions follow the active mode and ignore delayed replies from oth
     const reply = () => res.json({ success: true, binding: true, bindingMode: id === 'rework' ? 'rework' : 'normal', id: id === 'rework' ? 102 : 101 });
     if (holdPrint && id === 'rework') printReply = reply; else reply();
   });
-  app.post('/api/binding/print', (_req, res) => { releases++; res.json({ ok: true, jobs: [] }); });
+  app.post('/api/binding/scan', (req, res) => {
+    Object.assign(jobs.rework[0], { boundRework: true, reworkQrId: req.body.token });
+    res.json({ ok: true });
+  });
+  app.post('/api/binding/print', (req, res) => { releases.push(req.body); res.json({ ok: true, jobs: [] }); });
   app.use('/vendor', express.static(path.join(__dirname, '..', 'node_modules', 'jsbarcode', 'dist')));
   app.use(express.static(path.join(__dirname, '..', 'public')));
   const server = app.listen(0, '127.0.0.1'); await new Promise((r) => server.once('listening', r));
@@ -90,7 +95,17 @@ test('QR instructions follow the active mode and ignore delayed replies from oth
   assert.match(await text(), /Black Rework/); assert.match(await page.locator('#bindingNote').textContent(), /Black Rework/);
   assert.doesNotMatch(await text(), /Green|Red/);
   if (qaDir) await page.screenshot({ path: path.join(qaDir, 'rework-qr-message.png') });
+  await enter('0301');
+  const confirm = page.getByRole('button', { name: 'Confirm print', exact: true });
+  await confirm.waitFor();
+  assert.deepEqual(releases, []);
+  await enter('0302');
+  await page.locator('#bindingList').getByText('0302', { exact: true }).waitFor();
+  assert.deepEqual(releases, []);
+  await confirm.click();
+  await until(() => releases.length === 1);
+  assert.equal(releases[0].expected.reworkQrId, '0302');
   await page.locator('#tabs').getByRole('tab', { name: 'Other label', exact: true }).click();
   assert.equal(await text(), ''); assert.equal(await page.locator('#bindingPanel').isHidden(), true);
-  assert.equal(releases, 0); assert.deepEqual(errors, []);
+  assert.equal(releases.length, 1); assert.deepEqual(errors, []);
 });

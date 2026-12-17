@@ -515,6 +515,10 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         await page.locator('#labelMount').getByText('1 OF 2', { exact: true }).waitFor();
         await page.locator('#operatorSteps [aria-current="step"]').getByText('Bind Pair 1').waitFor();
         assert.deepEqual(await page.locator('#operatorSteps .operator-step__number').allTextContents(), ['1', '2', '3', '4']);
+        await page.getByRole('button', { name: 'Select Pair 2', exact: true }).click();
+        await page.locator('#labelMount').getByText('2 OF 2', { exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Select Pair 1', exact: true }).click();
+        await page.locator('#labelMount').getByText('1 OF 2', { exact: true }).waitFor();
         await page.locator('.b-pair.operator-current').getByText('Pair 1 of 2').waitFor();
         assert.equal(await page.getByRole('button', { name: 'Reprint Pair 1', exact: true }).isDisabled(), true);
         assert.equal(await page.getByRole('button', { name: 'Reprint Pair 2', exact: true }).isDisabled(), true);
@@ -556,7 +560,9 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
       assert.equal((await callBinding('remove', id)).status, 409);
       assert.equal((await callBinding('print', id, 2)).body.ok, false);
       assert.equal((await callBinding('scan', id, 1, '0101')).body.ok, false);
-      assert.equal((await callBinding('scan', id, 2, '0101')).body.ok, true);
+      const duplicateGreen = (await callBinding('scan', id, 2, '0101')).body;
+      assert.equal(duplicateGreen.ok, false);
+      assert.match(duplicateGreen.error, /Green Start QR 0101 is already used on Pair 1 of this job/);
       assert.equal((await callBinding('scan', id, 2, '2102')).body.ok, true);
       assert.equal((await callBinding('print', id, 2)).body.ok, false);
       await until(async () => (await printJobs())[0]?.status === 'done');
@@ -598,17 +604,30 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
         const input = page.locator('#jtcInput');
         await input.fill('2201'); await input.press('Enter');
+        await page.locator('#bindingError').getByText(/Red End QR 2201 is already used on Pair 1 of this job/).waitFor();
+        assert.equal((await printJobs()).length, 1);
+        await input.fill('2203'); await input.press('Enter');
+        const confirmPair = page.getByRole('button', { name: 'Confirm print · Pair 2', exact: true });
+        await confirmPair.waitFor();
+        assert.equal((await printJobs()).length, 1);
+        await input.fill('2204'); await input.press('Enter');
+        await page.locator('#labelMount').getByText('End QR: 2204', { exact: true }).waitFor();
+        assert.equal((await printJobs()).length, 1);
+        const stale = await api('/api/binding/print', { location: 'split', id, partNumber: 2,
+          expected: { startTag: 2102, endTag: 2203 } });
+        assert.match(stale.body.error, /QR binding changed/);
+        await confirmPair.click();
         await page.locator('#bindingState').getByText('Bind complete', { exact: true }).waitFor();
         await page.locator('#operatorSteps [aria-current="step"]').getByText('Scan JTC', { exact: true }).waitFor();
         await page.locator('#operatorInstruction').getByText('Labels queued. Scan or select the next JTC.', { exact: true }).waitFor();
-        await page.locator('#labelMount').getByText('End QR: 2201', { exact: true }).waitFor();
+        await page.locator('#labelMount').getByText('End QR: 2204', { exact: true }).waitFor();
         assert.equal(await page.locator('.b-pair').getByText('Bind complete', { exact: true }).count(), 2);
         assert.equal(await page.locator('.b-pair--scanning').count(), 0);
         await page.getByRole('button', { name: 'Preview Pair 1', exact: true }).click();
         await page.locator('#labelMount').getByText('1 OF 2', { exact: true }).waitFor();
         const secondPair = page.locator('.b-pair').filter({ hasText: 'Pair 2 of 2' });
         await secondPair.locator('.b-pill--green').getByText('2102', { exact: true }).waitFor();
-        await secondPair.locator('.b-pill--red').getByText('2201', { exact: true }).waitFor();
+        await secondPair.locator('.b-pill--red').getByText('2204', { exact: true }).waitFor();
         await page.locator('#labelMount').getByText('Start QR: 0101', { exact: true }).waitFor();
 
         await page.getByRole('button', { name: 'Clear', exact: true }).click();
@@ -623,7 +642,10 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
 
         await page.close();
       } else {
-        assert.equal((await callBinding('scan', id, 2, '2201')).body.ok, true);
+        const duplicateRed = (await callBinding('scan', id, 2, '2201')).body;
+        assert.equal(duplicateRed.ok, false);
+        assert.match(duplicateRed.error, /Red End QR 2201 is already used on Pair 1 of this job/);
+        assert.equal((await callBinding('scan', id, 2, '2204')).body.ok, true);
         assert.equal((await callBinding('print', id, 2)).body.ok, true);
       }
       await until(async () => (await printJobs()).length === 2 && (await printJobs()).every((j) => j.status === 'done'));
@@ -712,7 +734,7 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         assert.equal(await qty.inputValue(), '23');
         await qty.selectText();
         await qty.pressSequentially('20');
-        await page.waitForResponse((response) => response.url().endsWith('/api/binding?location=custom-split'));
+        await page.waitForResponse((response) => response.url().includes('/api/binding?location=custom-split'));
         assert.equal(await qty.inputValue(), '20');
         assert.equal(await page.locator('#splitQuantityTwo').innerText(), '26');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
@@ -721,18 +743,51 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         await page.getByRole('button', { name: 'Apply split', exact: true }).click();
         await page.locator('#status').getByText('Split saved: 20 + 26.', { exact: true }).waitFor();
         await page.locator('.b-pair').filter({ hasText: 'Pair 2 of 2' }).getByText('Qty 26', { exact: true }).waitFor();
+        const steps = page.locator('#operatorSteps');
+        const activeStep = steps.locator('[aria-current="step"]');
+        await activeStep.getByText('Bind Pair 1', { exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Select Pair 2', exact: true }).click();
+        await activeStep.getByText('Bind Pair 2', { exact: true }).waitFor();
+        assert.equal(await steps.locator('.operator-step--done').getByText('Bind Pair 1', { exact: true }).count(), 0);
+        const input = page.locator('#jtcInput');
+        const enterTag = async (tag) => {
+          await input.fill(tag);
+          await input.press('Enter');
+        };
+        await enterTag('2101');
+        await page.locator('#bindingError').getByText(/Green Start QR 2101 is already used on Pair 1 of this job/).waitFor();
+        await enterTag('2102');
+        await page.locator('.b-pair--current').getByText('2102', { exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Select Pair 1', exact: true }).click();
+        await page.locator('.b-pair--current').getByText('2101', { exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Select Pair 2', exact: true }).click();
+        await page.locator('.b-pair--current').getByText('2102', { exact: true }).waitFor();
+        await enterTag('2202');
+        const confirmSecond = page.getByRole('button', { name: 'Confirm print · Pair 2', exact: true });
+        await confirmSecond.waitFor();
+        assert.equal((await printJobs(location)).length, 0);
+        await confirmSecond.click();
+        await activeStep.getByText('Bind Pair 1', { exact: true }).waitFor();
+        await steps.locator('.operator-step--done').getByText('Bind Pair 2', { exact: true }).waitFor();
+        assert.equal((await updateSplit(21, 20)).status, 409);
+        await enterTag('2202');
+        await page.locator('#bindingError').getByText(/Red End QR 2202 is already used on Pair 2 of this job/).waitFor();
+        await enterTag('2201');
+        await page.getByRole('button', { name: 'Confirm print · Pair 1', exact: true }).click();
+        await activeStep.getByText('Scan JTC', { exact: true }).waitFor();
         await page.close();
       } else {
         assert.equal((await updateSplit(20)).status, 200);
+        assert.equal((await updateSplit(21)).status, 409);
+        for (const [part, tags] of [[2, ['2102', '2202']], [1, ['2101', '2201']]]) {
+          for (const tag of tags) assert.equal((await callBinding('scan', customId, part, tag, location)).body.ok, true);
+          assert.equal((await callBinding('print', customId, part, undefined, location)).body.ok, true);
+        }
       }
       assert.deepEqual((await bindings(location))[0].parts.map((part) => part.qty), [20, 26]);
       assert.equal((await bindings(location))[0].parts[0].startTag, 2101);
-      assert.equal((await updateSplit(21)).status, 409);
-      for (const [part, tags] of [[1, ['2101', '2201']], [2, ['2102', '2202']]]) {
-        for (const tag of tags) assert.equal((await callBinding('scan', customId, part, tag, location)).body.ok, true);
-        assert.equal((await callBinding('print', customId, part, undefined, location)).body.ok, true);
-      }
       await until(async () => (await printJobs(location)).length === 2 && (await printJobs(location)).every((j) => j.status === 'error'));
+      assert.deepEqual((await printJobs(location)).map((job) => job.splitPart), [{ number: 2, qty: 26 }, { number: 1, qty: 20 }]);
       if (chromium) {
         const page = await browser.newPage();
         await page.goto(base + '/');
@@ -749,9 +804,17 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
       await api('/api/queue/resume', { queueKey: one.queueKey });
       await until(async () => (await printJobs(location))[0].status === 'done');
       assert.equal((await printJobs(location))[1].status, 'error');
-      await api('/api/queue/resolve', { id: two.id, decision: 'retry' });
-      await api('/api/queue/resume', { queueKey: two.queueKey });
-      await until(async () => (await printJobs(location))[1].status === 'done');
+      assert.equal((await api('/api/queue/resolve', { id: two.id, decision: 'retry' })).status, 200);
+      assert.equal((await api('/api/queue/resume', { queueKey: two.queueKey })).status, 200);
+      let secondPrint;
+      try {
+        await until(async () => {
+          secondPrint = (await printJobs(location))[1];
+          return secondPrint.status === 'done';
+        });
+      } catch (error) {
+        throw new Error('Second split label did not finish after Retry: ' + JSON.stringify(secondPrint), { cause: error });
+      }
       const printed = labels.flat().map((b) => b.toString()).filter((s) => /"[12] OF 2"/.test(s));
       assert.equal(printed.length, 5);
       assert.equal(printed.filter((s) => s.includes(woLine) && s.includes(jtcLine)).length, 3);
@@ -759,7 +822,7 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
       for (const [part, tag] of [[1, '0101'], [2, '2102']]) {
         const text = splitLabels.find((s) => s.includes(`"${part} OF 2"`));
         assert.ok(text.includes(`TEXT 445,920,"3",270,1,1,"Start QR: ${tag}"`));
-        assert.ok(text.includes('TEXT 475,920,"3",270,1,1,"End QR: 2201"'));
+        assert.ok(text.includes(`TEXT 475,920,"3",270,1,1,"End QR: ${part === 1 ? '2201' : '2204'}"`));
       }
       for (const [part, qty] of [[1, 23], [2, 23], [1, 20], [2, 26]]) {
         const markerPosition = qty === 23 ? '45,136,"2",270' : '903,45,"2",0';
@@ -805,11 +868,25 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         await page.locator('.b-pill--green').getByText('2101', { exact: true }).waitFor();
         await page.locator('#labelMount').getByText('46', { exact: true }).waitFor();
         assert.equal(await page.locator('#labelMount').getByText('1 OF 2', { exact: true }).count(), 0);
-        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        const layout = await page.evaluate(() => {
+          const width = document.documentElement.scrollWidth;
+          const viewport = innerWidth;
+          const overflowing = width > viewport ? [...document.querySelectorAll('body *')]
+            .filter((el) => el.getBoundingClientRect().right > viewport)
+            .map((el) => ({ tag: el.tagName, id: el.id, right: el.getBoundingClientRect().right })).slice(0, 8) : [];
+          return { width, viewport, overflowing };
+        });
+        assert.ok(layout.width <= layout.viewport, JSON.stringify(layout));
         assert.equal((await scan('2201', 1)).body.ok, false);
         assert.equal((await printJobs()).length, 0);
         const input = page.locator('#jtcInput');
         await input.fill('2201'); await input.press('Enter');
+        const confirm = page.getByRole('button', { name: 'Confirm print', exact: true });
+        await confirm.waitFor();
+        assert.equal((await printJobs()).length, 0);
+        await input.fill('2103'); await input.press('Enter');
+        await page.locator('#labelMount').getByText('Start QR: 2103', { exact: true }).waitFor();
+        await confirm.click();
         await page.locator('#bindingState').getByText('Bind complete', { exact: true }).waitFor();
         await until(async () => (await printJobs())[0]?.status === 'done');
         assert.equal(await count.isDisabled(), true);
@@ -820,7 +897,7 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
         assert.equal((await printJobs())[0].workOrderQty, 46);
         const tspl = labels.flat().map((buf) => buf.toString()).findLast((text) => text.includes('"End QR: 2201"'));
         assert.match(tspl, /TEXT 200,220,"2",270,1,1,"46"/);
-        assert.match(tspl, /"Start QR: 2101"/);
+        assert.match(tspl, /"Start QR: 2103"/);
         assert.doesNotMatch(tspl, /"[12] OF 2"/);
       } finally {
         await page.close();
@@ -848,7 +925,8 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
       const secondPage = await fetch(searchUrl + '&before=' + encodeURIComponent(cursor));
       assert.deepEqual(await secondPage.json(), recent.body.slice(1));
       assert.equal(secondPage.headers.get('X-JTC-Next-Cursor'), null);
-      assert.equal((await api('/api/print', { jtcNo: input, location: 'fg' })).body.notDone, true);
+      const scanOutsideLeakTest = await api('/api/print', { jtcNo: input, location: 'fg' });
+      assert.equal(scanOutsideLeakTest.body.queued, true);
       assert.equal((await api('/api/print', { jtcNo: '*j999999', location })).status, 404);
       if (chromium) {
         const page = await browser.newPage();
@@ -889,8 +967,10 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
           assert.equal(await jtcInput.inputValue(), '9100');
           await keypad.getByRole('button', { name: 'Clear JTC field' }).click();
           assert.equal(await jtcInput.inputValue(), '');
-          await jtcInput.fill(input);
-          await jtcInput.press('Enter');
+          await jtcInput.blur();
+          await page.evaluate((value) => {
+            for (const key of [...value, 'Enter']) document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+          }, input);
           await page.locator('#bindingList .b-jtc').getByText(jtcNo, { exact: true }).waitFor();
           assert.equal(await keypad.isHidden(), true);
           assert.equal(await dropdown.isHidden(), true);
@@ -909,5 +989,8 @@ test('fg-print-ui integrates with the real multi-printer agent using isolated da
       const preview = await api('/api/label/model?location=' + location + '&bindingId=' + id + '&part=1&no=' + encodeURIComponent(input));
       assert.equal(preview.body.printJtc, jtcNo);
       assert.equal((await api('/api/binding/print', { location, id, partNumber: 1 })).body.ok, false);
+      for (const token of ['0101', '2201']) {
+        assert.equal((await api('/api/binding/scan', { location, id, partNumber: 1, token })).body.ok, true);
+      }
     });
   });
